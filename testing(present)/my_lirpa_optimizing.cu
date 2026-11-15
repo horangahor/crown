@@ -1523,15 +1523,16 @@ Vector network_forward(const FullyConnectedNetwork &net, const Vector &x) {
 
 // CROWN 알고리즘 
 
-// 단위행렬, 영벡터 복사 안하고 GPU에서 직접 만들기 (공용 커널 퓨전 함수)
+// 입력의 차원에 맞는 단위행렬, 영벡터 복사 안하고 GPU에서 직접 만들기 (공용 커널 퓨전 함수)
 __global__ void initialize_bound_state_gpu(
-    Matrix *lower_M, Matrix *upper_M, Vector *lower_p, Vector *upper_p,
-    int matrix_rows, int matrix_cols, int vector_n,
+    Matrix *lower_M, Matrix *upper_M, Vector *lower_p, Vector *upper_p, // 초기화 대상
+    int matrix_rows, int matrix_cols, int vector_n,  // 256 256 (행렬크기) 256 (입력차원)
     bool default_lower_M, bool default_upper_M,
     bool default_lower_p, bool default_upper_p) {
-  const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x; // i * 256  + 스레드 idx
   const int matrix_elements = matrix_rows * matrix_cols;
 
+  // tid 0번이 lower/upper M의 shape 설정
   if (tid == 0) {
     if (default_lower_M) {
       lower_M->rows = matrix_rows;
@@ -1545,6 +1546,7 @@ __global__ void initialize_bound_state_gpu(
     if (default_upper_p) upper_p->n = vector_n;
   }
 
+  // tid 하나하나가 256 * 256의 자리 하나를 차지하고 청소함 블록 하나가 한 행을 차지한다고 보면 될듯?
   if (tid < matrix_elements) {
     const int r = tid / matrix_cols;
     const int c = tid % matrix_cols;
@@ -2907,14 +2909,8 @@ private:
     compute_input_box_stream_gpu<<<(in_dim + 255) / 256, 256, 0, stream>>>(
         d_x0, d_eps, d_xl, d_xu, in_dim);
 
-    // 초기화
-    const int eye_blocks = (in_dim * in_dim + 255) / 256;
-    initialize_bound_state_gpu<<<eye_blocks, 256, 0, stream>>>(
-        d_lower_A, d_upper_A, d_lower_c, d_upper_c,
-        in_dim, in_dim, in_dim,
-        true, true, true, true);
-
     //  CROWN Forward 
+    // 첫 층의 항등행렬을 굳이 곱할 필요가 없다.
     for (int l = 0; l < net.num_layers; ++l) {
       const Matrix *d_W_pos = g_pool.d_weight_pos[l];
       const Matrix *d_W_neg = g_pool.d_weight_neg[l];
@@ -2923,18 +2919,28 @@ private:
       const int matrix_blocks = (matrix_elements + 255) / 256;
       const int vector_blocks = (weight_rows + 255) / 256;
       const Vector *d_bias = g_pool.d_bias[l];
+      // 임시 포인터를 만든다 , l : 0번일 때는 pre_lower/upper가 가중치를 가리키고, 아닐때는 affine bound 값을 가리켜야 하므로
+      const Matrix *pre_lower_A = d_pre_lower_A;
+      const Matrix *pre_upper_A = d_pre_upper_A;
+      const Vector *pre_lower_c = d_pre_lower_c;
+      const Vector *pre_upper_c = d_pre_upper_c;
 
-      // 기존 : matmul_pair_add_gpu<<<matrix_blocks, 256, 0, stream>>>랑 matvec_pair_bias_gpu<<<vector_blocks, 256, 0, stream>>>를 통합
-      matmul_bound_pair_gpu<<<matrix_blocks, 256, 0, stream>>>(
-          d_W_pos, d_lower_A, d_W_neg, d_upper_A,
-          d_pre_lower_A, d_pre_upper_A);
-      matvec_bound_pair_bias_gpu<<<vector_blocks, 256, 0, stream>>>(
-          d_W_pos, d_lower_c, d_W_neg, d_upper_c, d_bias,
-          d_pre_lower_c, d_pre_upper_c);
+      if (l == 0) {
+        // 입력의 affine 계수는 A = I, c = 0이므로 첫 층의 계수는 W와 b다.
+        pre_lower_A = pre_upper_A = g_pool.d_weight[l];
+        pre_lower_c = pre_upper_c = d_bias;
+      } else {
+        matmul_bound_pair_gpu<<<matrix_blocks, 256, 0, stream>>>(
+            d_W_pos, d_lower_A, d_W_neg, d_upper_A,
+            d_pre_lower_A, d_pre_upper_A);
+        matvec_bound_pair_bias_gpu<<<vector_blocks, 256, 0, stream>>>(
+            d_W_pos, d_lower_c, d_W_neg, d_upper_c, d_bias,
+            d_pre_lower_c, d_pre_upper_c);
+      }
 
       // 이번 층의 활성화 전 최소/최대 범위 구하기
       affine_minmax_pair_gpu<<<vector_blocks, 256, 0, stream>>>(
-          d_pre_lower_A, d_pre_lower_c, d_pre_upper_A, d_pre_upper_c,
+          pre_lower_A, pre_lower_c, pre_upper_A, pre_upper_c,
           d_xl, d_xu, d_pre_lower, d_pre_upper);
 
       // 꺾인 ReLU 함수를 (선형 완화: Relaxation)으로 감싸기
@@ -2965,8 +2971,8 @@ private:
       const int affine_elements = max(matrix_elements, weight_rows);
       const int affine_blocks = (affine_elements + 255) / 256;
       rowwise_scale_and_affine_pair_gpu<<<affine_blocks, 256, 0, stream>>>(
-          d_pre_lower_A, d_alpha_l, d_pre_lower_c, d_beta_l,
-          d_pre_upper_A, d_alpha_u, d_pre_upper_c, d_beta_u,
+          pre_lower_A, d_alpha_l, pre_lower_c, d_beta_l,
+          pre_upper_A, d_alpha_u, pre_upper_c, d_beta_u,
           d_lower_A, d_upper_A, d_lower_c, d_upper_c);
     }
 
