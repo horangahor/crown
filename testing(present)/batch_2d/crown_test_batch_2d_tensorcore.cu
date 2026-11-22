@@ -1,0 +1,359 @@
+#include<iostream>
+#include<cuda_runtime.h>
+#include<vector>
+#include<algorithm>
+#include<numeric>
+#include<chrono>
+#include<ctime>
+#include<cstdlib>
+#include "my_lirpa_batch_2d_tensorcore.cu"
+#include "../batch_common/crown_batch_csv.h"
+#include<fstream>
+#include <nvtx3/nvToolsExt.h>
+
+const char* MODEL_PATH = "C:/Users/user/Desktop/cuda/crown_sparse/Custom/Baseline mMIMO FC H hard short 80 HTHNN_LAY2_491 RELU 20241018 PRUNED 0.93_NO_SIGMOID_custom.bin";
+
+// jnunnv_v1_0/CustomToLirpa.py 참조
+// 모델.bin 의 구조
+// 매직(4바이트)버전(4)가중치 레이어 개수(4) 레이어별 노드 수(4 * (m+1))
+// 각 가중치 레이어의 가중치값 (n_out * n_in * 8바이트) / 편향값(n_out * 8바이트)
+FullyConnectedNetwork* load_custom_network(const char* filepath){
+    // 스택(Stack) 메모리 한계(1MB) 초과를 막기 위해 힙(Heap) 영역에 동적 할당
+    FullyConnectedNetwork* net = new FullyConnectedNetwork();
+
+    // 파일 오픈
+    std::ifstream file(filepath, std::ios::in | std::ios::binary);
+    if(!file.is_open()){
+        std::cerr << "Error opening file: " << filepath << std::endl;
+        return net;
+    }
+    
+    // NNCB Magic Number 읽기
+    char magic[4];
+    file.read(magic, 4);
+    if (std::string(magic, 4) != "NNCB") {
+        std::cerr << "유효한 커스텀 바이너리가 아닙니다. (magic 불일치)" << std::endl;
+        return net;
+    }
+
+    // 버전 읽기
+    int version;
+    file.read((char*)&version, sizeof(int));
+
+    // 레이어 개수 읽기
+    int m;
+    file.read((char*)&m, sizeof(int));
+    std::cout << "Magic: " << std::string(magic, 4) << ", Version: " << version << std::endl;
+    std::cout << "Number of Weight Layers (m): " << m << std::endl;
+    // 가중치 레이어 수가 m 개 이므로 총 레이어 수는 m+1 개
+    
+    net->num_layers = m; // 신경망 구조체에 총 레이어 수 저장
+
+    // 레이어별 노드 수 읽기 (sizes)
+    // sizes는 (m + 1) 개의 정수(int) 배열
+    // 예: 입력층 노드 수, 은닉층1 노드 수, ..., 출력층 노드 수
+    std::vector<int> sizes(m + 1);
+    // sizes.data() : 벡터가 가진 첫번째 데이터 주소 반환 , 배열처럼 쓰이므로
+    // 벡터에는 4(바이트) / 4 / 4 / 4 /.... 이런식으로 각각 들어감 (4자리씩 m+1 개 읽으니까)
+    file.read((char*)sizes.data(), sizeof(int) * (m + 1));
+
+    std::cout << "Number of each Layer Nodes (sizes): ";
+    for(int i = 0; i < m + 1; ++i) {
+        std::cout << sizes[i] << (i == m ? "" : ", ");
+    }
+    std::cout << std::endl;
+
+    // 가중치(W)와 편향(b) 읽기
+    for (int i = 0; i < m; ++i) {
+        // 특정 레이어의 입력 노드 수
+        int n_in = sizes[i];
+        // 특정 레이어의 출력 노드 수
+        int n_out = sizes[i + 1];
+
+        // 신경망 구조체에 in, out 차원 저장
+        net->layer_in_dim[i] = n_in;
+        net->layer_out_dim[i] = n_out;
+
+        // 가중치의 개수는 (n_in x n_out) = (n_out x n_in)
+        int w_elements = n_out * n_in;
+
+        // 편향의 개수는 n_out
+        int b_elements = n_out;
+
+        // .bin 파일은 float64(double) 형식으로 저장됨 -> double로 읽고 float으로 변환
+        std::vector<double> temp_W(w_elements);
+        std::vector<double> temp_b(b_elements);
+
+        file.read((char*)temp_W.data(), sizeof(double) * w_elements);
+        file.read((char*)temp_b.data(), sizeof(double) * b_elements);
+
+        std::cout << "- Layer " << i << " Weight read: " << n_out << " x " << n_in << std::endl;
+        std::cout << "- Layer " << i << " Bias read: " << n_out << std::endl;
+        
+        // 가중치는 행렬
+        net->W[i].rows = n_out;
+        net->W[i].cols = n_in;
+        // double -> float 변환하여 저장 (FP32 전환의 핵심)
+        for (int r = 0; r < n_out; ++r) {
+            for (int c = 0; c < n_in; ++c) {
+                net->W[i].a[r][c] = static_cast<float>(temp_W[r * n_in + c]);
+            }
+        }
+
+        // 편향은 벡터
+        net->b[i].n = n_out;
+        for (int r = 0; r < n_out; ++r) {
+            net->b[i].v[r] = static_cast<float>(temp_b[r]);
+        }
+
+        // 2. 활성화 함수 설정 (CustomToLirpa.py 규칙 적용)
+        if (i < m - 1) {
+            net->act[i] = ActivationType::Relu;
+            std::cout << "  -> Activation: ReLU" << std::endl;
+        } else {
+            net->act[i] = ActivationType::Linear;
+            std::cout << "  -> Activation: Linear" << std::endl;
+        }
+    }
+
+    return net;
+}
+
+// 전체 데이터셋 로더: (N x input_dim) float64 이진 파일을 한번에 로드
+// 변환 방법 (convert_to_bin.py): X.astype("<f8").tofile("test_data_all.bin")
+std::vector<Vector> load_all_data(const char* filepath, int input_dim, int& N_out) {
+    std::ifstream file(filepath, std::ios::in | std::ios::binary);
+    if (!file.is_open()) {
+        std::cerr << "Error opening data file: " << filepath << std::endl;
+        N_out = 0; return {};
+    }
+    // 파일 크기로 총 샘플 수 자동 계산
+    file.seekg(0, std::ios::end);
+    long long file_size = file.tellg();
+    file.seekg(0, std::ios::beg);
+    int N = static_cast<int>(file_size / (sizeof(double) * input_dim));
+    N_out = N;
+    std::cout << "Data file size: " << file_size << " bytes" << std::endl;
+    std::cout << "Detected N = " << N << " samples (dim=" << input_dim << ")" << std::endl;
+    std::vector<Vector> dataset(N);
+    std::vector<double> temp(input_dim);
+    for (int i = 0; i < N; ++i) {
+        file.read((char*)temp.data(), sizeof(double) * input_dim);
+        dataset[i].n = input_dim;
+        for (int d = 0; d < input_dim; ++d)
+            dataset[i].v[d] = static_cast<float>(temp[d]);
+    }
+    file.close();
+    return dataset;
+}
+
+// Top-k 강건성 인증 판정
+// sparse.py certify_topk_selection 함수 기반 구현 (max_diff CROWN과 매치되는 신경망 선택 안테나의 개수가 k-max_diff개 이상이면 봐줌(true))
+// 신경망 추론 값 : 신경망이 추론하고 선택한 상위 8개의 안테나
+// CROWN : 입력값에 대해 eps 만큼의 노이즈를 주었을 때 해당 신경망에서 나올 수 있는 출력값의 범위가 수학적으로 증명되어 있음 
+// (즉 lower bound 정렬로 8개 선택 가능시 해당 입력값 +- eps 내에서 수학적으로 상위 8개의 안테나가 항상 유지 된다는 소리)
+// CROWN 에서 노드 8개를 선택 가능한 경우(4번 과정), 신경망이 추론해 정렬한 결과와 CROWN lower bound의 인덱스가 매치하면 신경망이 같은 안테나를 선택했으므로
+// 실제 환경에서 해당 신경망의 입력에 noise가 추가되었을 때, 정답 8개 (== CROWN이 내놓은 상위 8개와 동일하다, 실험 때 lower bound 정렬이 noise 추가 안된 추론값의 정렬과 같으므로) 
+bool certify_topk(const Vector& y0, const Vector& lb, const Vector& ub, int k = 8, int max_diff = 0) {
+    // out_dim은 신경망의 출력 노드 수 , 출력 노드 수 유효성 검사
+    const int out_dim = y0.n;
+    if (out_dim <= 0 || out_dim > MAX_DIM) return false;
+
+    // 1. clean_topk: y0 오름차순 정렬, 뒤 k개 = top-k
+    // 기존 y_order는 vector를 기반으로 하여 heap 할당을 했음 (즉 동적 할당에서 생기는 jitter 문제가 있었다.)
+    // 스택으로 16개의 출력을 보관하는 배열을 만들어서 topk 검증 시간에서 jitter 문제 해결
+    int y_order[MAX_DIM];
+    std::iota(y_order, y_order + out_dim, 0); // 0 ~ 15 까지 연속된 숫자를 채워줌 (index 반환용)
+    std::sort(y_order, y_order + out_dim,
+              [&](int a, int b){ return y0.v[a] < y0.v[b]; }); // 0~ 15번 노드의 추론 값, 인덱스가 매치 된 상황에서 오름차순 정렬
+
+    // 2. order_lb: lb 내림차순 정렬
+    int order_lb[MAX_DIM];
+    std::iota(order_lb, order_lb + out_dim, 0); // 0 ~ 15 까지 연속된 숫자를 채워줌 (index 반환용)
+    std::sort(order_lb, order_lb + out_dim,
+              [&](int a, int b){ return lb.v[a] > lb.v[b]; }); // 0~ 15번 노드의 CROWN 하한값, 인덱스가 매치 된 상황에서 내림차순 정렬
+
+    // 3. sorted_ub: ub 내림차순 정렬
+    float sorted_ub[MAX_DIM];
+    for (int i = 0; i < out_dim; ++i) sorted_ub[i] = ub.v[i];
+    std::sort(sorted_ub, sorted_ub + out_dim, std::greater<float>()); // 0~ 15번 노드의 CROWN 상한값, 인덱스가 매치 된 상황에서 내림차순 정렬
+
+    // 4. gap_ok: lb[order_lb[k-1]] > sorted_ub[k]
+    if (lb.v[order_lb[k - 1]] <= sorted_ub[k]) return false;
+
+    // 5. guaranteed_topk (order_lb 앞 k개) 와 clean_topk 교집합 == k
+    int match = 0;
+    for (int i = 0; i < k; ++i)    // 0 ~ 7
+        for (int j = out_dim - k; j < out_dim; ++j)   // 16 - 8 = 8 , 8 ~ 15
+            if (order_lb[i] == y_order[j]) { ++match; break; } // 가장 높은 lower bound 인덱스 8개랑 , 상위 8개의 추론값인 y0 인덱스가 몇개 포함되는지 구함
+
+    return (match >= k - max_diff); // 8개 다 일치하면 해당 입력에 대해서는 강건성이 보장되었단 소리(epsilon으로 인한 CROWN 결과와 출력 값의 상위 8개 선택이 일치) true
+}
+// 즉 eps 를 바꿔가며 T/F 비율을 구해서 해당 신경망이 어디 eps까지 버틸 수 있는지 비율을 구하는 것임 (비율을 보고 관리자가 판단)
+
+
+#include <memory>
+
+int main(int argc, char **argv) {
+  try {
+    int method = 0, batch_size = 1024, sample_limit = 4096;
+    bool verify = false, one_epsilon = false;
+    float epsilon = 1e-4f;
+    std::string model_path = MODEL_PATH;
+    std::string data_path = "test_data_all.bin";
+    for (int a = 1; a < argc; ++a) {
+      const std::string option = argv[a];
+      if (option == "--help") {
+        std::cout << "Usage: crown_test_batch_2d_tensorcore [--method 0|1|2] [--batch-size N]\n"
+                     "  [--samples N (0=all)] [--model PATH] [--data PATH]\n"
+                     "  [--epsilon E (default: all 23 epsilons)] [--verify]\n"
+                     "--verify reports numerical differences and top-k changes against the B=1 FP32 Graph.\n";
+        return 0;
+      }
+      if (option == "--verify") { verify = true; continue; }
+      require(a + 1 < argc, "Missing option value: " + option);
+      const std::string value = argv[++a];
+      size_t parsed = 0;
+      if (option == "--method") method = std::stoi(value, &parsed);
+      else if (option == "--batch-size") batch_size = std::stoi(value, &parsed);
+      else if (option == "--samples") sample_limit = std::stoi(value, &parsed);
+      else if (option == "--epsilon") { epsilon = std::stof(value, &parsed); one_epsilon = true; }
+      else if (option == "--model") { model_path = value; parsed = value.size(); }
+      else if (option == "--data") { data_path = value; parsed = value.size(); }
+      else throw std::invalid_argument("Unknown option: " + option);
+      require(parsed == value.size(), "Invalid option value: " + value);
+    }
+    require(method >= 0 && method <= 2 && batch_size > 0 && sample_limit >= 0,
+            "Invalid method, batch size, or sample count.");
+    require(std::isfinite(epsilon) && epsilon >= 0.0f, "Invalid epsilon.");
+    CrownBatchCsv csv("batch_2d_tf32_experimental", method, batch_size, true);
+    std::unique_ptr<FullyConnectedNetwork> net(load_custom_network(model_path.c_str()));
+    require(net && net->num_layers > 0, "Model loading failed.");
+    const int output_dim = network_output_dim(*net);
+    require(output_dim > 8 && output_dim <= MAX_DIM, "Top-k=8 requires at least 9 output nodes.");
+    int available = 0;
+    std::vector<Vector> dataset = load_all_data(data_path.c_str(), network_input_dim(*net), available);
+    const int samples = sample_limit == 0 ? available : std::min(available, sample_limit);
+    require(samples > 0, "Dataset contains no inputs.");
+    dataset.resize(samples);
+    CrownBatch2DTensorCore batch;
+    batch.init(*net, batch_size, method, true);
+    std::vector<Vector> y(batch_size), lower(batch_size), upper(batch_size);
+    const std::vector<float> epsilons = one_epsilon ? std::vector<float>{epsilon} : std::vector<float>{
+      1e-6f, 1e-5f, 1e-4f, 2e-4f, 3e-4f, 4e-4f, 5e-4f, 6e-4f, 7e-4f, 8e-4f, 9e-4f,
+      1e-3f, 2e-3f, 3e-3f, 4e-3f, 5e-3f, 6e-3f, 7e-3f, 8e-3f, 9e-3f, 1e-2f, 1e-1f, 1.0f};
+    batch.run(dataset.data(), std::min(batch_size, samples), epsilons.front(), y.data(), lower.data(), upper.data());
+    if (verify) init_crown_cuda_graph(*net, method, 2);
+    std::cout << "Experiment 1-2, large 2D Tensor Core TF32/FP32, method=" << method
+              << ", batch_capacity=" << batch.capacity() << ", graph_nodes=" << batch.graph_nodes()
+              << ", allocated_device_MiB=" << batch.allocated_bytes() / 1048576.0 << '\n';
+    std::cout << "Experimental TF32 bounds: rounding-error enclosure has not been established.\n";
+    std::vector<double> batch_times;
+    double max_absolute_error[3]{};
+    double max_relative_error[3]{};
+    size_t different_values[3]{};
+    size_t changed_topk_cases = 0;
+    size_t fp32_false_to_tf32_true = 0, fp32_true_to_tf32_false = 0;
+    size_t lower_above_reference = 0, upper_below_reference = 0;
+    double max_lower_increase = 0, max_upper_decrease = 0;
+    std::vector<int> certification(batch_size);
+    size_t cases = 0;
+    double elapsed_us = 0;
+    CrownBatchPhaseTotals phases;
+    for (float eps : epsilons) {
+      int certified_count = 0, reference_certified_count = 0;
+      for (int offset = 0; offset < samples;) {
+        const int count = std::min(batch_size, samples - offset);
+        const auto started = std::chrono::steady_clock::now();
+        batch.run(dataset.data() + offset, count, eps, y.data(), lower.data(), upper.data());
+        const auto certification_started = std::chrono::steady_clock::now();
+        for (int s = 0; s < count; ++s) {
+          certification[s] = certify_topk(y[s], lower[s], upper[s], 8);
+          certified_count += certification[s];
+        }
+        const auto finished = std::chrono::steady_clock::now();
+        const double us = std::chrono::duration<double, std::micro>(finished - started).count();
+        const auto gpu_times = batch.gpu_times();
+        phases.infer_gpu_us += gpu_times.inference_us;
+        phases.crown_gpu_us += gpu_times.crown_us;
+        phases.certify_cpu_us += std::chrono::duration<double, std::micro>(finished - certification_started).count();
+        batch_times.push_back(us);
+        elapsed_us += us;
+        cases += count;
+        for (int s = 0; s < count; ++s) {
+          for (const Vector *v : {&y[s], &lower[s], &upper[s]})
+            for (int j = 0; j < output_dim; ++j)
+              require(std::isfinite(v->v[j]), "Batch output is not finite.");
+          if (verify) {
+            Vector reference_y, reference_lower, reference_upper;
+            run_crown_cuda_graph_combined(dataset[offset+s], eps, reference_y, reference_lower, reference_upper, method, false);
+            const Vector *reference[] = {&reference_y, &reference_lower, &reference_upper};
+            const Vector *actual[] = {&y[s], &lower[s], &upper[s]};
+            for (int type = 0; type < 3; ++type) {
+              for (int j = 0; j < output_dim; ++j) {
+                const float ref = reference[type]->v[j], value = actual[type]->v[j];
+                require(std::isfinite(ref), "FP32 reference output is not finite.");
+                const double difference = std::abs(static_cast<double>(value) - ref);
+                max_absolute_error[type] = std::max(max_absolute_error[type], difference);
+                max_relative_error[type] = std::max(max_relative_error[type], difference / std::max(1e-12, std::abs(static_cast<double>(ref))));
+                different_values[type] += std::memcmp(&ref, &value, sizeof(float)) != 0;
+              }
+            }
+            const bool reference_certified = certify_topk(reference_y, reference_lower, reference_upper, 8);
+            reference_certified_count += reference_certified;
+            changed_topk_cases += static_cast<bool>(certification[s]) != reference_certified;
+            fp32_false_to_tf32_true += certification[s] && !reference_certified;
+            fp32_true_to_tf32_false += !certification[s] && reference_certified;
+            for (int j = 0; j < output_dim; ++j) {
+              const double lower_increase = static_cast<double>(lower[s].v[j]) - reference_lower.v[j];
+              const double upper_decrease = static_cast<double>(reference_upper.v[j]) - upper[s].v[j];
+              lower_above_reference += lower_increase > 0;
+              upper_below_reference += upper_decrease > 0;
+              max_lower_increase = std::max(max_lower_increase, lower_increase);
+              max_upper_decrease = std::max(max_upper_decrease, upper_decrease);
+            }
+          }
+        }
+        offset += count;
+      }
+      std::cout << "eps=" << std::scientific << eps << ", experimental_T=" << certified_count
+                << ", experimental_F=" << samples - certified_count;
+      if (verify) std::cout << ", FP32_T=" << reference_certified_count;
+      std::cout << '\n';
+      csv.add_result(eps, certified_count, samples, verify ? reference_certified_count : -1);
+    }
+    std::sort(batch_times.begin(), batch_times.end());
+    const auto percentile = [&](double p) {
+      return batch_times[static_cast<size_t>(std::ceil(batch_times.size() * p)) - 1];
+    };
+    std::cout << std::fixed << std::setprecision(3)
+              << "Cases=" << cases << ", batches=" << batch_times.size()
+              << ", throughput_eval_s=" << cases * 1e6 / elapsed_us
+              << ", amortized_us_per_case=" << elapsed_us / cases << '\n'
+              << "Batch latency us (packing + transfer + Graph + output + CPU certification): mean="
+              << elapsed_us / batch_times.size() << ", P50=" << percentile(0.50)
+              << ", P95=" << percentile(0.95) << ", P99=" << percentile(0.99) << '\n';
+    if (verify) {
+      std::cout << "Compared cases=" << cases << ", changed_topk_cases=" << changed_topk_cases << '\n';
+      std::cout << "FP32 false -> TF32 true=" << fp32_false_to_tf32_true
+                << ", FP32 true -> TF32 false=" << fp32_true_to_tf32_false << '\n';
+      const char *names[] = {"y0", "lb", "ub"};
+      for (int type = 0; type < 3; ++type)
+        std::cout << std::scientific << names[type] << ": max_abs=" << max_absolute_error[type]
+                  << ", max_rel_floor_1e-12=" << max_relative_error[type]
+                  << ", different_values=" << different_values[type] << '\n';
+      std::cout << "Lower above FP32 reference: values=" << lower_above_reference << ", max_shift=" << max_lower_increase << '\n'
+                << "Upper below FP32 reference: values=" << upper_below_reference << ", max_shift=" << max_upper_decrease << '\n';
+    }
+    csv.save({samples, epsilons.size(), cases, batch_times.size(), elapsed_us,
+              percentile(0.50), percentile(0.95), percentile(0.99), phases});
+    cleanup_crown_cuda_graph();
+    gpu_pool_cleanup();
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "Error: " << error.what() << '\n';
+    cleanup_crown_cuda_graph();
+    gpu_pool_cleanup();
+    return 1;
+  }
+}
