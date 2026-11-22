@@ -1,7 +1,7 @@
+// 실험 1-3 | 배치 데이터를 큰 2D 행렬로 평탄화하고 cuBLAS FP32 GEMM으로 곱한다.
 // 메모리 풀 크기:
 //   - Matrix 슬롯 3개 (mat_add, matmul, rowwise_scale 등에서 최대 3개 동시 사용)
 //   - Vector 슬롯 6개 (relu_relax에서 최대 6개 동시 사용)
-//
 // 컴파일: nvcc -Xcompiler "/utf-8" -Xlinker "/STACK:134217728"
 //         -arch=sm_89 crown_test_mempool.cu -o crown_test_mempool.exe
 // ============================================================
@@ -3461,13 +3461,74 @@ private:
 } // namespace
 
 // ============================================================
-// Experiment 1-2: large 2D WMMA TF32 products with FP32 accumulation.
+// Experiment 1-3: packed, large 2D FP32 products using cuBLAS.
 // The copied single-sample implementation above is the reference path.
 // ============================================================
+#include <cublas_v2.h>
 #include <limits>
 #include <vector>
-#include "../batch_common/crown_batch_phase_timing.cuh"
-#include <mma.h>
+
+// CUDA 이벤트를 이용한 GPU 추론·CROWN 구간 계측
+#include <cuda_runtime.h>
+#include <stdexcept>
+
+struct CrownBatchGpuTimes {
+  double inference_us = 0;
+  double crown_us = 0;
+};
+
+class CrownBatchPhaseTimer {
+public:
+  CrownBatchPhaseTimer() = default;
+  CrownBatchPhaseTimer(const CrownBatchPhaseTimer&) = delete;
+  CrownBatchPhaseTimer& operator=(const CrownBatchPhaseTimer&) = delete;
+  ~CrownBatchPhaseTimer() { reset(); }
+
+  void init(bool enabled) {
+    if (enabled) {
+      for (auto& event : events_) check(cudaEventCreate(&event));
+    }
+  }
+
+  bool enabled() const { return events_[0] != nullptr; }
+
+  template<class Inference, class Bounds>
+  void capture(cudaStream_t stream, const Inference& inference, const Bounds& bounds) const {
+    mark(events_[0], stream);
+    inference();
+    mark(events_[1], stream);
+    bounds();
+    mark(events_[2], stream);
+  }
+
+  // The batch runner waits for its stream before the benchmark reads these events.
+  CrownBatchGpuTimes elapsed() const {
+    if (!enabled()) return {};
+    float inference_ms = 0, crown_ms = 0;
+    check(cudaEventElapsedTime(&inference_ms, events_[0], events_[1]));
+    check(cudaEventElapsedTime(&crown_ms, events_[1], events_[2]));
+    return {inference_ms * 1000.0, crown_ms * 1000.0};
+  }
+
+  void reset() noexcept {
+    for (auto& event : events_) {
+      if (event) cudaEventDestroy(event);
+      event = nullptr;
+    }
+  }
+
+private:
+  static void check(cudaError_t status) {
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  }
+
+  static void mark(cudaEvent_t event, cudaStream_t stream) {
+    if (event) check(cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal));
+  }
+
+  cudaEvent_t events_[3]{};
+};
+
 
 namespace {
 
@@ -3496,19 +3557,19 @@ __global__ void batch2d_input_box(const float *input, float *xl, float *xu,
   }
 }
 
-
-__global__ void batch2d_activation(float *values, size_t elements, int capacity,
-                                 ActivationType activation, const Batch2DParams *params) {
-  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-       i < elements; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    if (i % capacity >= params->count) continue;
-    if (activation == ActivationType::Relu) values[i] = relu(values[i]);
-  }
-}
-
 // Forward affine matrices are [output features, capacity * input_dim].
 // All samples form one large column dimension in this matrix product.
-
+__global__ void batch2d_add_bias(float *lower, float *upper, const float *bias,
+                                  size_t elements, int capacity, int count, ActivationType activation) {
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+       i < elements; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    if (i % capacity >= count) continue;
+    const float offset = bias[i / capacity];
+    const float value = lower[i] + offset;
+    lower[i] = activation == ActivationType::Relu ? relu(value) : value;
+    if (upper) upper[i] += offset;
+  }
+}
 
 __global__ void batch2d_forward_eval(const float *lower, const float *lower_c,
                                    const float *upper, const float *upper_c,
@@ -3601,7 +3662,6 @@ __global__ void batch2d_coeff(const float *lower, const float *upper,
   }
 }
 
-
 __global__ void batch2d_terms(Batch2DLayer layer, float *positive, float *negative,
                             int capacity, const Batch2DParams *params) {
   const size_t elements = static_cast<size_t>(layer.rows) * capacity;
@@ -3679,180 +3739,12 @@ __global__ void batch2d_identity(float *lower, float *upper, float *lower_p, flo
   }
 }
 
-namespace batch2d_tc {
-using MatrixA = nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 8,
-                                    nvcuda::wmma::precision::tf32, nvcuda::wmma::row_major>;
-using MatrixB = nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 8,
-                                    nvcuda::wmma::precision::tf32, nvcuda::wmma::row_major>;
-using Accumulator = nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 8, float>;
-}
-
-// One warp computes one 16x16 output tile, accumulating K in steps of 8.
-// TF32 conversion is local to the WMMA operands; persistent buffers stay FP32.
-__global__ void batch2d_tc_infer(Batch2DLayer layer, const float *input,
-                               float *output, int capacity, const Batch2DParams *params) {
-  __shared__ __align__(32) float weight_tile[16 * 8];
-  __shared__ __align__(32) float input_tile[8 * 16];
-  __shared__ __align__(32) float output_tile[16 * 16];
-  const int lane = threadIdx.x;
-  const int first_column = blockIdx.x * 16;
-  if (first_column >= params->count) return;
-  for (int first_row = blockIdx.y * 16; first_row < layer.rows; first_row += gridDim.y * 16) {
-    batch2d_tc::Accumulator sum;
-    nvcuda::wmma::fill_fragment(sum, 0.0f);
-    for (int k = 0; k < layer.cols; k += 8) {
-      for (int i = lane; i < 16 * 8; i += 32) {
-        const int row = first_row + i / 8, column = k + i % 8;
-        const float value = row < layer.rows && column < layer.cols
-            ? layer.weight[static_cast<size_t>(row) * layer.cols + column] : 0.0f;
-        weight_tile[i] = nvcuda::wmma::__float_to_tf32(value);
-      }
-      for (int i = lane; i < 8 * 16; i += 32) {
-        const int row = k + i / 16, sample = first_column + i % 16;
-        const float value = row < layer.cols && sample < params->count
-            ? input[static_cast<size_t>(row) * capacity + sample] : 0.0f;
-        input_tile[i] = nvcuda::wmma::__float_to_tf32(value);
-      }
-      __syncwarp();
-      batch2d_tc::MatrixA a;
-      batch2d_tc::MatrixB b;
-      nvcuda::wmma::load_matrix_sync(a, weight_tile, 8);
-      nvcuda::wmma::load_matrix_sync(b, input_tile, 16);
-      nvcuda::wmma::mma_sync(sum, a, b, sum);
-      __syncwarp();
-    }
-    nvcuda::wmma::store_matrix_sync(output_tile, sum, 16, nvcuda::wmma::mem_row_major);
-    __syncwarp();
-    for (int i = lane; i < 16 * 16; i += 32) {
-      const int row = first_row + i / 16, sample = first_column + i % 16;
-      if (row < layer.rows && sample < params->count)
-        output[static_cast<size_t>(row) * capacity + sample] = output_tile[i] + layer.bias[row];
-    }
-    __syncwarp();
-  }
-}
-
-// W+ * lower + W- * upper and W+ * upper + W- * lower.
-// sample_stride is input_dim for affine matrices and 1 for constants.
-__global__ void batch2d_tc_forward_pair(Batch2DLayer layer, const float *lower,
-                                      const float *upper, float *out_lower, float *out_upper,
-                                      int columns, int sample_stride, bool add_bias,
-                                      const Batch2DParams *params) {
-  __shared__ __align__(32) float positive_tile[16 * 8], negative_tile[16 * 8];
-  __shared__ __align__(32) float lower_tile[8 * 16], upper_tile[8 * 16];
-  __shared__ __align__(32) float result_lower[16 * 16], result_upper[16 * 16];
-  const int lane = threadIdx.x;
-  const int first_column = blockIdx.x * 16;
-  if (first_column >= columns || first_column / sample_stride >= params->count) return;
-  for (int first_row = blockIdx.y * 16; first_row < layer.rows; first_row += gridDim.y * 16) {
-    batch2d_tc::Accumulator lo, hi;
-    nvcuda::wmma::fill_fragment(lo, 0.0f);
-    nvcuda::wmma::fill_fragment(hi, 0.0f);
-    for (int k = 0; k < layer.cols; k += 8) {
-      for (int i = lane; i < 16 * 8; i += 32) {
-        const int row = first_row + i / 8, column = k + i % 8;
-        const bool valid = row < layer.rows && column < layer.cols;
-        const size_t index = static_cast<size_t>(row) * layer.cols + column;
-        positive_tile[i] = nvcuda::wmma::__float_to_tf32(valid ? layer.positive[index] : 0.0f);
-        negative_tile[i] = nvcuda::wmma::__float_to_tf32(valid ? layer.negative[index] : 0.0f);
-      }
-      for (int i = lane; i < 8 * 16; i += 32) {
-        const int row = k + i / 16, column = first_column + i % 16;
-        const bool valid = row < layer.cols && column < columns && column / sample_stride < params->count;
-        const size_t index = static_cast<size_t>(row) * columns + column;
-        lower_tile[i] = nvcuda::wmma::__float_to_tf32(valid ? lower[index] : 0.0f);
-        upper_tile[i] = nvcuda::wmma::__float_to_tf32(valid ? upper[index] : 0.0f);
-      }
-      __syncwarp();
-      batch2d_tc::MatrixA wp, wn;
-      batch2d_tc::MatrixB al, au;
-      nvcuda::wmma::load_matrix_sync(wp, positive_tile, 8);
-      nvcuda::wmma::load_matrix_sync(wn, negative_tile, 8);
-      nvcuda::wmma::load_matrix_sync(al, lower_tile, 16);
-      nvcuda::wmma::load_matrix_sync(au, upper_tile, 16);
-      nvcuda::wmma::mma_sync(lo, wp, al, lo);
-      nvcuda::wmma::mma_sync(lo, wn, au, lo);
-      nvcuda::wmma::mma_sync(hi, wp, au, hi);
-      nvcuda::wmma::mma_sync(hi, wn, al, hi);
-      __syncwarp();
-    }
-    nvcuda::wmma::store_matrix_sync(result_lower, lo, 16, nvcuda::wmma::mem_row_major);
-    nvcuda::wmma::store_matrix_sync(result_upper, hi, 16, nvcuda::wmma::mem_row_major);
-    __syncwarp();
-    for (int i = lane; i < 16 * 16; i += 32) {
-      const int row = first_row + i / 16, column = first_column + i % 16;
-      if (row < layer.rows && column < columns && column / sample_stride < params->count) {
-        const size_t index = static_cast<size_t>(row) * columns + column;
-        const float bias = add_bias ? layer.bias[row] : 0.0f;
-        out_lower[index] = result_lower[i] + bias;
-        out_upper[index] = result_upper[i] + bias;
-      }
-    }
-    __syncwarp();
-  }
-}
-
-// The two [batch * specification_rows, K] matrices share the right-hand W.
-__global__ void batch2d_tc_backward_pair(const float *lower, const float *upper,
-                                       float *out_lower, float *out_upper, Batch2DLayer layer,
-                                       int rows, const Batch2DParams *params) {
-  __shared__ __align__(32) float lower_tile[16 * 8], upper_tile[16 * 8];
-  __shared__ __align__(32) float weight_tile[8 * 16];
-  __shared__ __align__(32) float result_lower[16 * 16], result_upper[16 * 16];
-  const int lane = threadIdx.x;
-  const int first_column = blockIdx.x * 16;
-  const size_t total_rows = static_cast<size_t>(params->count) * rows;
-  for (size_t first_row = static_cast<size_t>(blockIdx.y) * 16;
-       first_row < total_rows; first_row += static_cast<size_t>(gridDim.y) * 16) {
-    batch2d_tc::Accumulator lo, hi;
-    nvcuda::wmma::fill_fragment(lo, 0.0f);
-    nvcuda::wmma::fill_fragment(hi, 0.0f);
-    for (int k = 0; k < layer.rows; k += 8) {
-      for (int i = lane; i < 16 * 8; i += 32) {
-        const size_t row = first_row + i / 8;
-        const int column = k + i % 8;
-        const bool valid = row < total_rows && column < layer.rows;
-        const size_t index = row * layer.rows + column;
-        lower_tile[i] = nvcuda::wmma::__float_to_tf32(valid ? lower[index] : 0.0f);
-        upper_tile[i] = nvcuda::wmma::__float_to_tf32(valid ? upper[index] : 0.0f);
-      }
-      for (int i = lane; i < 8 * 16; i += 32) {
-        const int row = k + i / 16, column = first_column + i % 16;
-        const float value = row < layer.rows && column < layer.cols
-            ? layer.weight[static_cast<size_t>(row) * layer.cols + column] : 0.0f;
-        weight_tile[i] = nvcuda::wmma::__float_to_tf32(value);
-      }
-      __syncwarp();
-      batch2d_tc::MatrixA al, au;
-      batch2d_tc::MatrixB weight;
-      nvcuda::wmma::load_matrix_sync(al, lower_tile, 8);
-      nvcuda::wmma::load_matrix_sync(au, upper_tile, 8);
-      nvcuda::wmma::load_matrix_sync(weight, weight_tile, 16);
-      nvcuda::wmma::mma_sync(lo, al, weight, lo);
-      nvcuda::wmma::mma_sync(hi, au, weight, hi);
-      __syncwarp();
-    }
-    nvcuda::wmma::store_matrix_sync(result_lower, lo, 16, nvcuda::wmma::mem_row_major);
-    nvcuda::wmma::store_matrix_sync(result_upper, hi, 16, nvcuda::wmma::mem_row_major);
-    __syncwarp();
-    for (int i = lane; i < 16 * 16; i += 32) {
-      const size_t row = first_row + i / 16;
-      const int column = first_column + i % 16;
-      if (row < total_rows && column < layer.cols) {
-        out_lower[row * layer.cols + column] = result_lower[i];
-        out_upper[row * layer.cols + column] = result_upper[i];
-      }
-    }
-    __syncwarp();
-  }
-}
-
-class CrownBatch2DTensorCore {
+class CrownBatch2DLibrary {
 public:
-  CrownBatch2DTensorCore() = default;
-  CrownBatch2DTensorCore(const CrownBatch2DTensorCore&) = delete;
-  CrownBatch2DTensorCore& operator=(const CrownBatch2DTensorCore&) = delete;
-  ~CrownBatch2DTensorCore() { cleanup(); }
+  CrownBatch2DLibrary() = default;
+  CrownBatch2DLibrary(const CrownBatch2DLibrary&) = delete;
+  CrownBatch2DLibrary& operator=(const CrownBatch2DLibrary&) = delete;
+  ~CrownBatch2DLibrary() { cleanup(); }
 
   void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false) {
     require(batch_capacity > 0, "Batch capacity must be positive.");
@@ -3868,8 +3760,14 @@ public:
       require(network.act[l] == ActivationType::Relu || network.act[l] == ActivationType::Linear,
               "The batch Graph supports ReLU and Linear activations.");
     }
-    require(batch_capacity <= std::numeric_limits<int>::max() / network_input_dim(network),
-            "Batch capacity exceeds the matrix column index range.");
+    int max_batch_dimension = network_input_dim(network);
+    if (method == 1) max_batch_dimension = std::max(max_batch_dimension, network_output_dim(network));
+    if (method == 2) {
+      for (int l = 0; l < network.num_layers; ++l)
+        max_batch_dimension = std::max(max_batch_dimension, network.layer_out_dim[l]);
+    }
+    require(batch_capacity <= std::numeric_limits<int>::max() / max_batch_dimension,
+            "Batch capacity exceeds the 2D matrix dimension range.");
     cleanup();
     net_ = &network;
     capacity_ = batch_capacity;
@@ -3877,13 +3775,13 @@ public:
     input_dim_ = network_input_dim(network);
     output_dim_ = network_output_dim(network);
     try {
-      int device = 0;
-      cudaDeviceProp properties{};
-      check(cudaGetDevice(&device));
-      check(cudaGetDeviceProperties(&properties, device));
-      require(properties.major >= 8, "TF32 WMMA requires compute capability 8.0 or higher.");
       check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
       phase_timer_.init(measure_phases);
+      check_blas(cublasCreate(&blas_), "cublasCreate");
+      check_blas(cublasSetStream(blas_, stream_), "cublasSetStream");
+      constexpr size_t workspace_bytes = 4 * 1024 * 1024;
+      auto *workspace = allocate(workspace_bytes / sizeof(float));
+      check_blas(cublasSetWorkspace(blas_, workspace, workspace_bytes), "cublasSetWorkspace");
       check(cudaMalloc(reinterpret_cast<void**>(&params_), sizeof(Batch2DParams)));
       allocated_bytes_ += sizeof(Batch2DParams);
       for (int l = 0; l < network.num_layers; ++l) {
@@ -3895,19 +3793,20 @@ public:
         max_rows_ = std::max(max_rows_, layer.rows);
         const size_t elements = static_cast<size_t>(layer.rows) * layer.cols;
         layer.weight = allocate(elements);
-        layer.positive = allocate(elements);
-        layer.negative = allocate(elements);
         layer.bias = allocate(layer.rows);
-        std::vector<float> weight(elements), positive(elements), negative(elements);
+        std::vector<float> weight(elements);
         for (int r = 0; r < layer.rows; ++r) {
           for (int c = 0; c < layer.cols; ++c) {
             const size_t i = static_cast<size_t>(r) * layer.cols + c;
             weight[i] = network.W[l].a[r][c];
-            positive[i] = pos(weight[i]);
-            negative[i] = neg(weight[i]);
           }
         }
         check(cudaMemcpy(layer.weight, weight.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
+        layer.positive = allocate(elements);
+        layer.negative = allocate(elements);
+        std::vector<float> positive(elements), negative(elements);
+        std::transform(weight.begin(), weight.end(), positive.begin(), [](float w) { return pos(w); });
+        std::transform(weight.begin(), weight.end(), negative.begin(), [](float w) { return neg(w); });
         check(cudaMemcpy(layer.positive, positive.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
         check(cudaMemcpy(layer.negative, negative.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
         check(cudaMemcpy(layer.bias, network.b[l].v, layer.rows * sizeof(float), cudaMemcpyHostToDevice));
@@ -3936,19 +3835,7 @@ public:
       check(cudaHostAlloc(reinterpret_cast<void**>(&host_input_), inputs * sizeof(float), cudaHostAllocDefault));
       check(cudaHostAlloc(reinterpret_cast<void**>(&host_output_), 3 * outputs * sizeof(float), cudaHostAllocDefault));
       std::fill(host_input_, host_input_ + inputs, 0.0f);
-      check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
-      try {
-        phase_timer_.capture(stream_, [&] { record_inference(); }, [&] { record_bounds(); });
-      } catch (...) {
-        cudaGraph_t abandoned = nullptr;
-        cudaStreamEndCapture(stream_, &abandoned);
-        if (abandoned) cudaGraphDestroy(abandoned);
-        throw;
-      }
-      const cudaError_t capture_status = cudaStreamEndCapture(stream_, &graph_);
-      check(capture_status);
-      check(cudaGetLastError());
-      check(cudaGraphInstantiate(&instance_, graph_, nullptr, nullptr, 0));
+      capture_graph(capacity_, graph_, instance_);
     } catch (...) {
       cleanup();
       throw;
@@ -3965,6 +3852,7 @@ public:
     for (int s = 0; s < count; ++s)
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
     if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled());
+    const cudaGraphExec_t execution = graph_for_count(count);
     for (int j = 0; j < input_dim_; ++j)
       for (int s = 0; s < count; ++s)
         host_input_[static_cast<size_t>(j) * capacity_ + s] = input[s].v[j];
@@ -3972,7 +3860,7 @@ public:
     check(cudaMemcpyAsync(params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_));
     check(cudaMemcpyAsync(input_, host_input_, static_cast<size_t>(capacity_) * input_dim_ * sizeof(float),
                           cudaMemcpyHostToDevice, stream_));
-    check(cudaGraphLaunch(instance_, stream_));
+    check(cudaGraphLaunch(execution, stream_));
     check(cudaMemcpyAsync(host_output_, output_, static_cast<size_t>(capacity_) * output_dim_ * 3 * sizeof(float),
                           cudaMemcpyDeviceToHost, stream_));
     check(cudaStreamSynchronize(stream_));
@@ -3990,7 +3878,9 @@ public:
 
   int capacity() const { return capacity_; }
   CrownBatchGpuTimes gpu_times() const { return phase_timer_.elapsed(); }
-  size_t allocated_bytes() const { return allocated_bytes_; }
+  size_t allocated_bytes() const {
+    return allocated_bytes_;
+  }
   size_t graph_nodes() const {
     size_t nodes = 0;
     check(cudaGraphGetNodes(graph_, nullptr, &nodes));
@@ -4000,8 +3890,11 @@ public:
   void cleanup() noexcept {
     if (stream_) cudaStreamSynchronize(stream_);
     if (instance_) cudaGraphExecDestroy(instance_);
+    if (tail_instance_) cudaGraphExecDestroy(tail_instance_);
     if (graph_) cudaGraphDestroy(graph_);
     phase_timer_.reset();
+    if (blas_) cublasDestroy(blas_);
+    blas_ = nullptr;
     for (float *ptr : allocations_) cudaFree(ptr);
     if (params_) cudaFree(params_);
     if (host_input_) cudaFreeHost(host_input_);
@@ -4010,6 +3903,7 @@ public:
     allocations_.clear();
     layers_ = {};
     net_ = nullptr; stream_ = nullptr; graph_ = nullptr; instance_ = nullptr;
+    tail_instance_ = nullptr; tail_count_ = 0;
     params_ = nullptr; host_input_ = host_output_ = nullptr;
     capacity_ = input_dim_ = output_dim_ = max_dim_ = max_rows_ = 0;
     allocated_bytes_ = 0;
@@ -4019,6 +3913,67 @@ private:
   static void check(cudaError_t error) {
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
   }
+  static void check_blas(cublasStatus_t status, const char *operation) {
+    if (status != CUBLAS_STATUS_SUCCESS)
+      throw std::runtime_error(std::string(operation) + ": " + cublasGetStatusString(status));
+  }
+
+  void capture_graph(int count, cudaGraph_t& graph, cudaGraphExec_t& execution) {
+    check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+    try {
+      phase_timer_.capture(stream_, [&] { record_inference(count); }, [&] { record_bounds(count); });
+      check(cudaGetLastError());
+    } catch (...) {
+      cudaGraph_t abandoned = nullptr;
+      cudaStreamEndCapture(stream_, &abandoned);
+      if (abandoned) cudaGraphDestroy(abandoned);
+      throw;
+    }
+    const cudaError_t capture_status = cudaStreamEndCapture(stream_, &graph);
+    check(capture_status);
+    check(cudaGraphInstantiate(&execution, graph, nullptr, nullptr, 0));
+  }
+
+  cudaGraphExec_t graph_for_count(int count) {
+    if (count == capacity_) return instance_;
+    if (count != tail_count_) {
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t execution = nullptr;
+      try {
+        capture_graph(count, graph, execution);
+      } catch (...) {
+        if (execution) cudaGraphExecDestroy(execution);
+        if (graph) cudaGraphDestroy(graph);
+        throw;
+      }
+      cudaGraphDestroy(graph);
+      if (tail_instance_) cudaGraphExecDestroy(tail_instance_);
+      tail_instance_ = execution;
+      tail_count_ = count;
+    }
+    return tail_instance_;
+  }
+
+  void gemm(int rows, int columns, int inner,
+            const float *left, const float *right, int stride, float *output, float beta) {
+    // Row-major C = A * B is column-major C^T = B^T * A^T in the same buffers.
+    const float alpha = 1.0f;
+    check_blas(cublasGemmEx(blas_, CUBLAS_OP_N, CUBLAS_OP_N,
+                            columns, rows, inner, &alpha,
+                            right, CUDA_R_32F, stride, left, CUDA_R_32F, inner,
+                            &beta, output, CUDA_R_32F, stride,
+                            CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT), "cublasGemmEx");
+  }
+
+  void forward_gemm_pair(int layer_index, const float *lower, const float *upper,
+                         float *out_lower, float *out_upper, int columns, int stride) {
+    const auto& layer = layers_[layer_index];
+    gemm(layer.rows, columns, layer.cols, layer.positive, lower, stride, out_lower, 0.0f);
+    gemm(layer.rows, columns, layer.cols, layer.negative, upper, stride, out_lower, 1.0f);
+    gemm(layer.rows, columns, layer.cols, layer.positive, upper, stride, out_upper, 0.0f);
+    gemm(layer.rows, columns, layer.cols, layer.negative, lower, stride, out_upper, 1.0f);
+  }
+
   float *allocate(size_t elements) {
     require(elements <= std::numeric_limits<size_t>::max() / sizeof(float), "Allocation size overflow.");
     float *ptr = nullptr;
@@ -4034,11 +3989,6 @@ private:
   static dim3 matrix_grid(int columns, size_t rows) {
     return dim3(static_cast<unsigned>((static_cast<size_t>(columns) + 31) / 32),
                 static_cast<unsigned>(std::min<size_t>((rows + 7) / 8, 65535)));
-  }
-
-  static dim3 tensor_grid(int columns, size_t rows) {
-    return dim3(static_cast<unsigned>((static_cast<size_t>(columns) + 15) / 16),
-                static_cast<unsigned>(std::min<size_t>((rows + 15) / 16, 65535)));
   }
 
   void allocate_backward() {
@@ -4073,20 +4023,20 @@ private:
     term_negative_ = allocate(static_cast<size_t>(capacity_) * max_rows_);
   }
 
-  void record_inference() {
+  void record_inference(int count) {
     const float *current = input_;
     for (int l = 0; l < net_->num_layers; ++l) {
       const auto layer = layers_[l];
       float *destination = l == net_->num_layers - 1 ? output_ : inference_[l % 2];
-      batch2d_tc_infer<<<tensor_grid(capacity_, layer.rows), 32, 0, stream_>>>(
-          layer, current, destination, capacity_, params_);
-      batch2d_activation<<<blocks(static_cast<size_t>(layer.rows) * capacity_), 256, 0, stream_>>>(
-          destination, static_cast<size_t>(layer.rows) * capacity_, capacity_, layer.activation, params_);
+      gemm(layer.rows, count, layer.cols, layer.weight, current, capacity_, destination, 0.0f);
+      const size_t elements = static_cast<size_t>(layer.rows) * capacity_;
+      batch2d_add_bias<<<blocks(elements), 256, 0, stream_>>>(
+          destination, nullptr, layer.bias, elements, capacity_, count, layer.activation);
       current = destination;
     }
   }
 
-  void record_forward() {
+  void record_forward(int count) {
     for (int l = 0; l < net_->num_layers; ++l) {
       const auto layer = layers_[l];
       const int columns = capacity_ * input_dim_;
@@ -4096,12 +4046,14 @@ private:
       const float *pre_lower_c = first ? layer.bias : forward_lower_c_[1];
       const float *pre_upper_c = first ? layer.bias : forward_upper_c_[1];
       if (!first) {
-        batch2d_tc_forward_pair<<<tensor_grid(columns, layer.rows), 32, 0, stream_>>>(
-            layer, forward_lower_[0], forward_upper_[0], forward_lower_[1], forward_upper_[1],
-            columns, input_dim_, false, params_);
-        batch2d_tc_forward_pair<<<tensor_grid(capacity_, layer.rows), 32, 0, stream_>>>(
-            layer, forward_lower_c_[0], forward_upper_c_[0], forward_lower_c_[1], forward_upper_c_[1],
-            capacity_, 1, true, params_);
+        forward_gemm_pair(l, forward_lower_[0], forward_upper_[0],
+                          forward_lower_[1], forward_upper_[1], count * input_dim_, columns);
+        forward_gemm_pair(l, forward_lower_c_[0], forward_upper_c_[0],
+                          forward_lower_c_[1], forward_upper_c_[1], count, capacity_);
+        const size_t elements = static_cast<size_t>(layer.rows) * capacity_;
+        batch2d_add_bias<<<blocks(elements), 256, 0, stream_>>>(
+            forward_lower_c_[1], forward_upper_c_[1], layer.bias, elements, capacity_,
+            count, ActivationType::Linear);
       }
       batch2d_forward_eval<<<matrix_grid(capacity_, layer.rows), dim3(32, 8), 0, stream_>>>(
           pre_lower, pre_lower_c, pre_upper, pre_upper_c, xl_, xu_, pre_lower_, pre_upper_,
@@ -4122,12 +4074,14 @@ private:
 
   void record_backward_step(const float *lower, const float *lower_p,
                             const float *upper, const float *upper_p,
-                            int rows, int layer_index, int destination, bool shared_weight) {
+                            int rows, int layer_index, int destination, bool shared_weight, int count) {
     const auto layer = layers_[layer_index];
     batch2d_coeff<<<blocks(static_cast<size_t>(capacity_) * rows * layer.rows), 256, 0, stream_>>>(
         lower, upper, coeff_lower_, coeff_upper_, layer, rows, capacity_, shared_weight, params_);
-    batch2d_tc_backward_pair<<<tensor_grid(layer.cols, static_cast<size_t>(capacity_) * rows), 32, 0, stream_>>>(
-        coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], layer, rows, params_);
+    gemm(count * rows, layer.cols, layer.rows, coeff_lower_, layer.weight, layer.cols,
+         backward_lower_[destination], 0.0f);
+    gemm(count * rows, layer.cols, layer.rows, coeff_upper_, layer.weight, layer.cols,
+         backward_upper_[destination], 0.0f);
     batch2d_terms<<<blocks(static_cast<size_t>(capacity_) * layer.rows), 256, 0, stream_>>>(
         layer, term_positive_, term_negative_, capacity_, params_);
     batch2d_backward_bias<<<blocks(static_cast<size_t>(capacity_) * rows), 256, 0, stream_>>>(
@@ -4136,14 +4090,14 @@ private:
         rows, layer.rows, capacity_, shared_weight, params_);
   }
 
-  void record_backward_only_relaxations() {
+  void record_backward_only_relaxations(int count) {
     for (int k = 0; k < net_->num_layers; ++k) {
       const auto layer = layers_[k];
       const float *lower = layer.weight, *upper = layer.weight;
       const float *lower_p = layer.bias, *upper_p = layer.bias;
       int destination = 0;
       for (int r = k - 1; r >= 0; --r) {
-        record_backward_step(lower, lower_p, upper, upper_p, layer.rows, r, destination, r == k - 1);
+        record_backward_step(lower, lower_p, upper, upper_p, layer.rows, r, destination, r == k - 1, count);
         lower = backward_lower_[destination]; upper = backward_upper_[destination];
         lower_p = backward_lower_p_[destination]; upper_p = backward_upper_p_[destination];
         destination = 1 - destination;
@@ -4156,11 +4110,11 @@ private:
     }
   }
 
-  void record_bounds() {
+  void record_bounds(int count) {
     batch2d_input_box<<<blocks(static_cast<size_t>(capacity_) * input_dim_), 256, 0, stream_>>>(
         input_, xl_, xu_, static_cast<size_t>(capacity_) * input_dim_, capacity_, params_);
-    if (method_ == 2) record_backward_only_relaxations();
-    else record_forward();
+    if (method_ == 2) record_backward_only_relaxations(count);
+    else record_forward(count);
     if (method_ == 0) return;
     // Preserve the original final identity initialization and all backward layers.
     batch2d_identity<<<blocks(static_cast<size_t>(capacity_) * output_dim_ * output_dim_), 256, 0, stream_>>>(
@@ -4170,7 +4124,7 @@ private:
     for (int l = net_->num_layers - 1; l >= 0; --l) {
       const int destination = 1 - current;
       record_backward_step(backward_lower_[current], backward_lower_p_[current],
-                           backward_upper_[current], backward_upper_p_[current], output_dim_, l, destination, false);
+                           backward_upper_[current], backward_upper_p_[current], output_dim_, l, destination, false, count);
       current = destination;
     }
     batch2d_backward_eval<<<blocks(static_cast<size_t>(capacity_) * output_dim_), 256, 0, stream_>>>(
@@ -4188,6 +4142,9 @@ private:
   CrownBatchPhaseTimer phase_timer_;
   cudaGraph_t graph_ = nullptr;
   cudaGraphExec_t instance_ = nullptr;
+  cudaGraphExec_t tail_instance_ = nullptr;
+  int tail_count_ = 0;
+  cublasHandle_t blas_ = nullptr;
   Batch2DParams *params_ = nullptr;
   std::array<Batch2DLayer, MAX_LAYERS> layers_{};
   std::vector<float*> allocations_;

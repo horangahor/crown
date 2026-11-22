@@ -8,14 +8,17 @@ my_lirpa_batch_2d_fp32 는 배치의 첫번째 방안으로 큰 2차원 행렬�
 
 Batch experiments (run from testing(present) in the x64 Native Tools Command Prompt):
 
-nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_2d/crown_test_batch_2d_fp32.cu -o crown_test_batch_2d_fp32.exe
-nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_2d/crown_test_batch_2d_tensorcore.cu -o crown_test_batch_2d_tensorcore.exe
-nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_2d/crown_test_batch_2d_cublas.cu -lcublas -o crown_test_batch_2d_cublas.exe
-nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_2d/crown_test_batch_2d_cusparse.cu -lcusparse -o crown_test_batch_2d_cusparse.exe
-nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_3d/crown_test_batch_3d_fp32.cu -o crown_test_batch_3d_fp32.exe
-nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_3d/crown_test_batch_3d_tensorcore.cu -o crown_test_batch_3d_tensorcore.exe
-nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_3d/crown_test_batch_3d_cublas.cu -lcublas -o crown_test_batch_3d_cublas.exe
-nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_3d/crown_test_batch_3d_cusparse.cu -lcusparse -o crown_test_batch_3d_cusparse.exe
+nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_2d/1-1_fp32/crown_test_batch_2d_fp32.cu -o crown_test_batch_2d_fp32.exe
+nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_2d/1-2_tensorcore/crown_test_batch_2d_tensorcore.cu -o crown_test_batch_2d_tensorcore.exe
+nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_2d/1-3_cublas/crown_test_batch_2d_cublas.cu -lcublas -o crown_test_batch_2d_cublas.exe
+nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_2d/1-4_cusparse/crown_test_batch_2d_cusparse.cu -lcusparse -o crown_test_batch_2d_cusparse.exe
+nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_3d/2-1_fp32/crown_test_batch_3d_fp32.cu -o crown_test_batch_3d_fp32.exe
+nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_3d/2-2_tensorcore/crown_test_batch_3d_tensorcore.cu -o crown_test_batch_3d_tensorcore.exe
+nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_3d/2-3_cublas/crown_test_batch_3d_cublas.cu -lcublas -o crown_test_batch_3d_cublas.exe
+nvcc -std=c++17 -lineinfo -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 batch_3d/2-4_cusparse/crown_test_batch_3d_cusparse.cu -lcusparse -o crown_test_batch_3d_cusparse.exe
+
+Each variant builds from the two .cu files in its own folder with the CUDA Toolkit.
+To build a copied pair, run its command in the copied folder and pass only the runner's filename as the source.
 
 Run the executables from testing(present) for the shared input data, timing/ and results/.
 Use --model PATH and --data PATH when running with files at different locations.

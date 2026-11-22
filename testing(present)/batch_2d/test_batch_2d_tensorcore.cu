@@ -1,5 +1,15 @@
+// 실험 1-2의 2D 평탄화 + Tensor Core 구현이 정확하게 계산하는지 확인하는 검증용 테스트다.
+// 검사 대상은 my_lirpa_batch_2d_tensorcore.cu의 행렬곱과 배치 실행 코드다.
+//
+// 1. 추론과 CROWN Forward/Backward에 쓰는 Tensor Core 행렬곱을 작은 예제로 검증한다.
+//    CPU에서 입력에 같은 TF32 반올림을 적용해 기준값을 구하고, GPU 결과가 허용 오차 안에 드는지 확인한다.
+// 2. 작은 테스트 신경망으로 CUDA Graph를 반복 실행하며 배치에 넣는 샘플 수를 바꾼다.
+//    처음부터 17개 자리를 확보한 경우와 3개에서 17개로 버퍼를 늘린 경우를 비교해,
+//    같은 입력의 추론값과 CROWN 하한·상한이 일치하는지 확인한다.
+//
+// 실제 모델과 데이터의 성능 측정 및 CSV 기록은 crown_test_batch_2d_tensorcore.cu가 담당한다.
 #define main tensor_cli_main
-#include "crown_test_batch_2d_tensorcore.cu"
+#include "1-2_tensorcore/crown_test_batch_2d_tensorcore.cu"
 #undef main
 #include <cfloat>
 #include <cstdint>
