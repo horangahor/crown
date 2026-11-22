@@ -3,3 +3,5 @@ nvcc -Xcompiler "/utf-8" -Xlinker "/STACK:8388608" -arch=sm_89 my_lirpa.cu -o my
 
 nvcc -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 crown_test_op_only_GPU.cu -o crown_test_op_only_GPU.exe
 
+my_lirpa_optimizing 는 temp_fp32 브랜치로 추적중인 최적화 원본 파일
+my_lirpa_batch_2d_fp32 는 배치의 첫번째 방안으로 큰 2차원 행렬곱으로 평탄화 + 기존 FP32 커널을 사용한 파일

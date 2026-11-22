@@ -6,13 +6,14 @@
 #include<chrono>
 #include<ctime>
 #include<cstdlib>
+#include<filesystem>
 #include "my_lirpa_optimizing.cu"
 #include<fstream>
 #include <nvtx3/nvToolsExt.h>
 
 const char* MODEL_PATH = "C:/Users/user/Desktop/cuda/crown_sparse/Custom/Baseline mMIMO FC H hard short 80 HTHNN_LAY2_491 RELU 20241018 PRUNED 0.93_NO_SIGMOID_custom.bin";
 
-// 컴파일 : nvcc -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 crown_test_all_data.cu -o crown_test_all_data.exe
+// 컴파일 : nvcc -std=c++17 -Xcompiler "/utf-8" -Xlinker "/STACK:134217728" -arch=sm_89 crown_test_all_data.cu -o crown_test_all_data.exe
 
 // jnunnv_v1_0/CustomToLirpa.py 참조
 // 모델.bin 의 구조
@@ -225,6 +226,14 @@ struct ScopedGpuClockLock {
 };
 
 int main(int argc, char** argv) {
+    try {
+        std::filesystem::create_directories("timing");
+        std::filesystem::create_directories("results");
+    } catch (const std::filesystem::filesystem_error& error) {
+        std::cerr << "Error: could not create CSV directories: " << error.what() << '\n';
+        return 1;
+    }
+
     // 0. GPU 클록 고정 (프로그램 시작 시 고정, 종료 시 자동 해제)
     ScopedGpuClockLock clock_guard(2800);
 
@@ -547,8 +556,9 @@ int main(int argc, char** argv) {
     }
 
     // 8. CSV 저장 (sparse.py와 동일 컬럼: method, eps, T, F, ratio)
-    std::string str_result_csv = std::string(method_str) + "_" + output_csv;
-    std::ofstream csv_file(str_result_csv);
+    const auto result_csv = std::filesystem::path("results") /
+        (std::string(method_str) + "_" + std::filesystem::path(output_csv).filename().string());
+    std::ofstream csv_file(result_csv);
     if (csv_file.is_open()) {
         csv_file << "method,eps,T,F,ratio" << std::endl;
         for (int i = 0; i < (int)eps_list.size(); ++i) {
@@ -559,19 +569,19 @@ int main(int argc, char** argv) {
                      << std::fixed << std::setprecision(6) << all_results[i].ratio << std::endl;
         }
         csv_file.close();
-        std::cout << "results saved to " << str_result_csv << std::endl;
-    } else {
-        std::cerr << "Error: could not write to " << str_result_csv << std::endl;
     }
+    bool csv_saved = static_cast<bool>(csv_file);
+    if (csv_saved) std::cout << "results saved to " << result_csv.string() << std::endl;
+    else std::cerr << "Error: could not write to " << result_csv.string() << std::endl;
 
     // 9. 타이밍 로그 CSV에 누적 기록 (실행할 때마다 append)
     {
-        const char* timing_csv = "timing_log_crown.csv";
+        const auto timing_csv = std::filesystem::path("timing") / "timing_log_crown.csv";
         // 파일이 없으면 헤더 먼저 작성
         bool write_header = false;
         {
             std::ifstream check(timing_csv);
-            write_header = !check.is_open();
+            write_header = check.peek() == std::ifstream::traits_type::eof();
         }
 
         std::ofstream log(timing_csv, std::ios::app);
@@ -611,10 +621,10 @@ int main(int argc, char** argv) {
                 << std::setprecision(4) << avg_certify_ms     << "\n";
 
             log.close();
-            std::cout << "timing log appended to " << timing_csv << std::endl;
-        } else {
-            std::cerr << "Warning: could not write to timing_log_crown.csv" << std::endl;
         }
+        if (log) std::cout << "timing log appended to " << timing_csv.string() << std::endl;
+        else std::cerr << "Error: could not write to " << timing_csv.string() << std::endl;
+        csv_saved = csv_saved && static_cast<bool>(log);
     }
 
     // 10. 메모리 해제
@@ -622,5 +632,5 @@ int main(int argc, char** argv) {
         cleanup_crown_cuda_graph();
     }
     delete net;
-    return 0;
+    return csv_saved ? 0 : 1;
 }

@@ -3065,7 +3065,7 @@ private:
     compute_input_box_stream_gpu<<<(in_dim + 255) / 256, 256, 0, stream>>>(
         d_x0, d_eps, d_xl, d_xu, in_dim);
 
-    // [2] 모든 레이어의 이완 계수(alpha, beta)를 Backward-Only Iteration으로 계산
+    // [2] 레이어별 pre-activation bound와 이완 계수(alpha, beta)를 순서대로 계산
     for (int k = 0; k < net.num_layers; ++k) {
       // 카피 커널 쓸 필요 없이 이미 VRAM에 올라간 가중치를 그대로 사용
       Matrix *lower_M     = g_pool.d_weight[k];
