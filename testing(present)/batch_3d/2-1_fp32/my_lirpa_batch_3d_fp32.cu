@@ -3831,30 +3831,47 @@ public:
     }
   }
 
-  // The network must stay alive and immutable between init() and cleanup().
-  // Calls are synchronous. A count above capacity grows buffers and recaptures.
   void run(const Vector *input, int count, float eps, Vector *y, Vector *lower, Vector *upper) {
+    //  초기화 여부 및 인자 유효성 검증
     require(net_ != nullptr && instance_ != nullptr, "Batch Graph has not been initialized.");
     require(count >= 0 && std::isfinite(eps) && eps >= 0.0f, "Invalid count or epsilon.");
     if (count == 0) return;
     require(input && y && lower && upper, "Null batch input/output.");
     for (int s = 0; s < count; ++s)
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
+
+    // 요청 샘플 수(count)가 현재 버퍼 용량(capacity_)보다 크면 버퍼 재할당 및 Graph 재캡처
     if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled());
+
+    // count == capacity_이면 기본 Graph(instance_), 그보다 작은 마지막 배치면 tail 전용 Graph 선택/캡처
     const cudaGraphExec_t execution = graph_for_count(count);
+
+    //  입력 패킹: 전치 없이 샘플별로 연속 배치 [count, input_dim_]
+    //    (각 샘플의 벡터가 통째로 붙어 있어 memcpy로 바로 복사 가능)
     const size_t input_row_bytes = static_cast<size_t>(input_dim_) * sizeof(float);
     for (int sample = 0; sample < count; ++sample)
+    // memcpy (dst, src, bytes)
       std::memcpy(host_input_ + static_cast<size_t>(sample) * input_dim_, input[sample].v, input_row_bytes);
+
+    //  실행 파라미터(count, eps)와 실제 사용분(count개 샘플)만 GPU로 비동기 복사 (H2D)
     const Batch3DParams params{count, eps};
     check(cudaMemcpyAsync(params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_));
     check(cudaMemcpyAsync(input_, host_input_, count * input_row_bytes, cudaMemcpyHostToDevice, stream_));
+
+    //  CUDA Graph 실행 (추론 + CROWN 바운드 계산; 각 샘플은 그리드 Z축으로 병렬 처리)
     check(cudaGraphLaunch(execution, stream_));
+
+    //    출력 버퍼 비동기 복사 (D2H) 후 완료 대기
+    //    output_ 메모리 배치: [y (capacity_*out) | lower (capacity_*out) | upper (capacity_*out)]
+    //    cudaMemcpy2DAsync로 각 영역(총 3줄, pitch = capacity_*out)에서 앞쪽 count개 샘플만 복사한다.
     const size_t output_elements = static_cast<size_t>(capacity_) * output_dim_;
     const size_t output_pitch = output_elements * sizeof(float);
     const size_t output_row_bytes = static_cast<size_t>(output_dim_) * sizeof(float);
     check(cudaMemcpy2DAsync(host_output_, output_pitch, output_, output_pitch, count * output_row_bytes,
                             3, cudaMemcpyDeviceToHost, stream_));
     check(cudaStreamSynchronize(stream_));
+
+    // 출력 언패킹: 각 샘플의 y, lower, upper 벡터가 연속 저장되어 있어 memcpy로 바로 복원
     for (int sample = 0; sample < count; ++sample) {
       y[sample].n = lower[sample].n = upper[sample].n = output_dim_;
       const size_t offset = static_cast<size_t>(sample) * output_dim_;

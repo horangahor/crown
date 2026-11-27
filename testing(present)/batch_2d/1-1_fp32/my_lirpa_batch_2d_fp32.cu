@@ -3347,117 +3347,6 @@ void stage_crown_cuda_graph_input(const Vector& src) {
   dst->n = active_dim;
   std::memcpy(dst->v, src.v, static_cast<size_t>(active_dim) * sizeof(float));
 }
-
-
-// 얘는 재귀버전이라 CUDA로 재작성하기 쉽지 않을 것임.. ==> 이터레이션 버전 추가
-/*
-class LiRPABackwardOnly {
-public:
-  BackwardBoundResult bound(const FullyConnectedNetwork &net, const Vector &x0,
-                            float eps, const Matrix *output_lower_M = nullptr,
-                            const Vector *output_lower_p = nullptr,
-                            const Matrix *output_upper_M = nullptr,
-                            const Vector *output_upper_p = nullptr) const {
-    require(x0.n == network_input_dim(net),
-            "LiRPABackwardOnly input dimension mismatch.");
-
-    LayerBound layer_bounds[MAX_LAYERS]{};
-    for (int l = 0; l < net.num_layers; ++l) {
-      layer_bounds[l] =
-          build_one_layer_relaxation(net, l, x0, eps, layer_bounds);
-    }
-
-    const int output_dim = network_output_dim(net);
-    Matrix lower_M = output_lower_M ? *output_lower_M : make_eye(output_dim);
-    Matrix upper_M = output_upper_M ? *output_upper_M : make_eye(output_dim);
-    Vector lower_p =
-        output_lower_p ? *output_lower_p : make_zero_vector(lower_M.rows);
-    Vector upper_p =
-        output_upper_p ? *output_upper_p : make_zero_vector(upper_M.rows);
-
-    require(lower_M.cols == output_dim && upper_M.cols == output_dim,
-            "Output spec matrix column mismatch.");
-    require(lower_M.rows == upper_M.rows,
-            "Output spec lower/upper row mismatch.");
-    require(lower_p.n == lower_M.rows && upper_p.n == upper_M.rows,
-            "Output spec vector row mismatch.");
-
-    for (int l = net.num_layers - 1; l >= 0; --l) {
-      const LayerBound &lb = layer_bounds[l];
-      backward_one_layer(lower_M, lower_p, upper_M, upper_p, net.W[l], net.b[l],
-                         lb.alpha_lower, lb.beta_lower, lb.alpha_upper,
-                         lb.beta_upper);
-    }
-
-    BackwardBoundResult out;
-    out.final_affine.lower_A = lower_M;
-    out.final_affine.lower_c = lower_p;
-    out.final_affine.upper_A = upper_M;
-    out.final_affine.upper_c = upper_p;
-    out.final_lower = affine_min(lower_M, lower_p, x0, eps);
-    out.final_upper = affine_max(upper_M, upper_p, x0, eps);
-    out.num_layer_bounds = net.num_layers;
-    for (int l = 0; l < net.num_layers; ++l) {
-      out.layer_bounds[l] = layer_bounds[l];
-    }
-    return out;
-  }
-
-private:
-  static void relax_activation(ActivationType act, const Vector &pre_lower,
-                               const Vector &pre_upper, Vector &alpha_l,
-                               Vector &beta_l, Vector &alpha_u,
-                               Vector &beta_u) {
-    if (act == ActivationType::Linear) {
-      alpha_l = make_zero_vector(pre_lower.n);
-      alpha_u = make_zero_vector(pre_lower.n);
-      beta_l = make_zero_vector(pre_lower.n);
-      beta_u = make_zero_vector(pre_lower.n);
-      for (int i = 0; i < pre_lower.n; ++i) {
-        alpha_l.v[i] = 1.0;
-        alpha_u.v[i] = 1.0;
-      }
-    } else if (act == ActivationType::Relu) {
-      relu_relax(pre_lower, pre_upper, alpha_l, beta_l, alpha_u, beta_u);
-    } else if (act == ActivationType::Sigmoid) {
-      sigmoid_relax(pre_lower, pre_upper, alpha_l, beta_l, alpha_u, beta_u);
-    } else {
-      throw std::invalid_argument("No relaxation for activation.");
-    }
-  }
-
-  static LayerBound build_one_layer_relaxation(const FullyConnectedNetwork &net, int layer,
-                             const Vector &x0, float eps,
-                             const LayerBound *previous_layer_bounds) {
-    Matrix lower_M = net.W[layer];
-    Matrix upper_M = net.W[layer];
-    Vector lower_p = net.b[layer];
-    Vector upper_p = net.b[layer];
-
-    for (int prev = layer - 1; prev >= 0; --prev) {
-      const LayerBound &lb = previous_layer_bounds[prev];
-      backward_one_layer(lower_M, lower_p, upper_M, upper_p, net.W[prev],
-                         net.b[prev], lb.alpha_lower, lb.beta_lower,
-                         lb.alpha_upper, lb.beta_upper);
-    }
-
-    const Vector pre_lower = affine_min(lower_M, lower_p, x0, eps);
-    const Vector pre_upper = affine_max(upper_M, upper_p, x0, eps);
-
-    Vector alpha_l, beta_l, alpha_u, beta_u;
-    relax_activation(net.act[layer], pre_lower, pre_upper, alpha_l, beta_l,
-                     alpha_u, beta_u);
-
-    LayerBound out;
-    out.dim = alpha_l.n;
-    out.alpha_lower = alpha_l;
-    out.beta_lower = beta_l;
-    out.alpha_upper = alpha_u;
-    out.beta_upper = beta_u;
-    return out;
-  }
-};
-*/
 } // namespace
 
 // ============================================================
@@ -3556,15 +3445,30 @@ __global__ void batch2d_input_box(const float *input, float *xl, float *xu,
   }
 }
 
+// 추론 2D 행렬곱 커널: Y = W * X + b
+//    W (layer.weight): [layer.rows, layer.cols]
+//    X (input):        [layer.cols, capacity]  (각 샘플이 열로 배치됨)
+//    Y (output):       [layer.rows, capacity]
+//    호출 구성: grid = (ceil(capacity/32), ceil(layer.rows/8), 1), block = (32, 8, 1)
+//     ==> 스레드 1개 = 출력 원소 1개 (row, sample), 1 Warp(x=0..31) = 같은 뉴런의 연속 32개 샘플
 __global__ void batch2d_infer_matmul(Batch2DLayer layer, const float *input,
                                    float *output, int capacity, const Batch2DParams *params) {
+  //이 스레드가 담당할 출력 위치: x축 = 샘플 번호, y축 = 출력 뉴런 번호
   const int sample = blockIdx.x * blockDim.x + threadIdx.x;
   const int row = blockIdx.y * blockDim.y + threadIdx.y;
+
+  //실제 샘플 수(params->count) 또는 출력 뉴런 수(layer.rows)를 벗어난 스레드는 종료
   if (sample >= params->count || row >= layer.rows) return;
+
+  // 편향(bias)으로 초기화한 뒤, 입력 차원(k = 0..layer.cols-1)에 대해 내적 누적
   float sum = layer.bias[row];
   for (int k = 0; k < layer.cols; ++k)
+    // weight[row, k]: 같은 워프 내 32스레드가 동일 주소 읽기 (브로드캐스트)
+    // input[k, sample]: 같은 워프 내 32스레드가 인접 주소 읽기 (메모리 병합, Coalesced)
     sum += layer.weight[static_cast<size_t>(row) * layer.cols + k]
          * input[static_cast<size_t>(k) * capacity + sample];
+
+  // 계산된 출력값을 [layer.rows, capacity] 레이아웃의 (row, sample) 위치에 기록
   output[static_cast<size_t>(row) * capacity + sample] = sum;
 }
 
@@ -3577,8 +3481,6 @@ __global__ void batch2d_activation(float *values, size_t elements, int capacity,
   }
 }
 
-// Forward affine matrices are [output features, capacity * input_dim].
-// All samples form one large column dimension in this matrix product.
 __global__ void batch2d_forward_matmul(Batch2DLayer layer, const float *lower,
                                      const float *upper, float *out_lower, float *out_upper,
                                      int columns, int input_dim, const Batch2DParams *params) {
@@ -3688,8 +3590,6 @@ __global__ void batch2d_forward_update(const float *lower, const float *lower_c,
   }
 }
 
-// Backward matrices are [capacity * specification_rows, features].
-// Stacking sample rows gives a large 2D product with the common weight matrix.
 __global__ void batch2d_coeff(const float *lower, const float *upper,
                              float *out_lower, float *out_upper, Batch2DLayer layer,
                              int rows, int capacity, bool shared_weight,
@@ -3909,27 +3809,43 @@ public:
     }
   }
 
-  // The network must stay alive and immutable between init() and cleanup().
-  // Calls are synchronous. A count above capacity grows buffers and recaptures.
+
   void run(const Vector *input, int count, float eps, Vector *y, Vector *lower, Vector *upper) {
+    // 초기화 여부 및 인자 유효성 검증
     require(net_ != nullptr && instance_ != nullptr, "Batch Graph has not been initialized.");
     require(count >= 0 && std::isfinite(eps) && eps >= 0.0f, "Invalid count or epsilon.");
     if (count == 0) return;
     require(input && y && lower && upper, "Null batch input/output.");
     for (int s = 0; s < count; ++s)
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
+
+    // 요청 샘플 수(count)가 현재 버퍼 용량(capacity_)보다 크면 버퍼 재할당 및 CUDA Graph 재캡처
     if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled());
+
+    // 입력 패킹(전치): 샘플별 벡터 input[0..count-1]을 열 벡터로 세워
+    //    [input_dim_, capacity_] 크기의 2D row-major 행렬로 배치한다.
+    //    (W * X 형태로 바로 곱하고, 워프 내 연속 샘플 접근을 coalesced 되게 하기 위함)
     for (int j = 0; j < input_dim_; ++j)
       for (int s = 0; s < count; ++s)
+    // capacity_는 인자로 준 배치사이즈 (고정 크기) , count는 실제로 묶을 샘플 수 
         host_input_[static_cast<size_t>(j) * capacity_ + s] = input[s].v[j];
+
+    // 실행 파라미터(count, eps)와 입력 행렬을 GPU로 비동기 복사 (H2D)
     const Batch2DParams params{count, eps};
     check(cudaMemcpyAsync(params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_));
     check(cudaMemcpyAsync(input_, host_input_, static_cast<size_t>(capacity_) * input_dim_ * sizeof(float),
                           cudaMemcpyHostToDevice, stream_));
+
+    // init()에서 캡처해 둔 CUDA Graph 실행 (추론 + CROWN 바운드 계산)
     check(cudaGraphLaunch(instance_, stream_));
+
+    // 출력 버퍼를 호스트로 비동기 복사 (D2H) 후 완료 대기
+    //    output_ 메모리 배치: [추론 결과 y | 하한 lower | 상한 upper] (각 [output_dim_, capacity_])
     check(cudaMemcpyAsync(host_output_, output_, static_cast<size_t>(capacity_) * output_dim_ * 3 * sizeof(float),
                           cudaMemcpyDeviceToHost, stream_));
     check(cudaStreamSynchronize(stream_));
+
+    // 출력 언패킹(역전치): [output_dim_, capacity_] 레이아웃에서 샘플별 벡터로 복원
     const size_t output_elements = static_cast<size_t>(capacity_) * output_dim_;
     for (int s = 0; s < count; ++s) {
       y[s].n = lower[s].n = upper[s].n = output_dim_;
@@ -3985,6 +3901,7 @@ private:
   static int blocks(size_t elements) {
     return static_cast<int>(std::min<size_t>((elements + 255) / 256, 65535));
   }
+  // 가로 columns, 세로 rows 출력 행렬을 dim3(32,8) 블록으로 덮기 위한 gridDim을 계산함
   static dim3 matrix_grid(int columns, size_t rows) {
     return dim3(static_cast<unsigned>((static_cast<size_t>(columns) + 31) / 32),
                 static_cast<unsigned>(std::min<size_t>((rows + 7) / 8, 65535)));
