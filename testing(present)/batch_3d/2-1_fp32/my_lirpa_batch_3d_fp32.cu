@@ -3588,6 +3588,61 @@ __global__ void batch3d_eval(const float *lower, const float *lower_c,
   }
 }
 
+constexpr int batch3d_ordered_tile = 32;
+
+__global__ void batch3d_eval_tiled_ordered(const float *lower, const float *lower_c,
+                                           const float *upper, const float *upper_c,
+                                           const float *xl, const float *xu, float *out_lower,
+                                           float *out_upper, int rows, int input_dim, bool shared_weight) {
+  constexpr int tile = batch3d_ordered_tile;
+  // The extra column keeps the transposed tile writes in distinct shared-memory banks.
+  __shared__ float tile_lower[tile][tile + 1], tile_upper[tile][tile + 1];
+  extern __shared__ float input_box[];
+  const size_t sample = blockIdx.x;
+  const int first_row = blockIdx.y * tile;
+  const int thread = threadIdx.x;
+  for (int j = thread; j < input_dim; j += blockDim.x) {
+    input_box[j] = xl[sample * input_dim + j];
+    input_box[input_dim + j] = xu[sample * input_dim + j];
+  }
+
+  const int row = first_row + thread;
+  const bool evaluates = thread < tile && row < rows;
+  const size_t output_row = sample * rows + row;
+  const size_t source_row = shared_weight ? row : output_row;
+  float lo = evaluates ? lower_c[source_row] : 0.0f;
+  float hi = evaluates ? upper_c[source_row] : 0.0f;
+  for (int start = 0; start < input_dim; start += tile) {
+    const int features = min(tile, input_dim - start);
+    for (int index = thread; index < tile * tile; index += blockDim.x) {
+      const int tile_row = index / tile;
+      const int feature = index % tile;
+      const int load_row = first_row + tile_row;
+      if (load_row < rows && feature < features) {
+        const size_t load_source = shared_weight ? load_row : sample * rows + load_row;
+        const size_t i = load_source * input_dim + start + feature;
+        tile_lower[feature][tile_row] = lower[i];
+        tile_upper[feature][tile_row] = upper[i];
+      }
+    }
+    __syncthreads();
+    if (evaluates) {
+      // Match the baseline's bias-first accumulation in increasing feature order.
+      for (int feature = 0; feature < features; ++feature) {
+        const int j = start + feature;
+        const float lv = tile_lower[feature][thread], uv = tile_upper[feature][thread];
+        lo += pos(lv) * input_box[j] + neg(lv) * input_box[input_dim + j];
+        hi += pos(uv) * input_box[input_dim + j] + neg(uv) * input_box[j];
+      }
+    }
+    __syncthreads();
+  }
+  if (evaluates) {
+    out_lower[output_row] = lo;
+    out_upper[output_row] = hi;
+  }
+}
+
 __global__ void batch3d_relax(const float *lower, const float *upper, Batch3DLayer layer, int count) {
   const size_t elements = static_cast<size_t>(layer.rows) * count;
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3749,7 +3804,8 @@ public:
   CrownBatch3D& operator=(const CrownBatch3D&) = delete;
   ~CrownBatch3D() { cleanup(); }
 
-  void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false) {
+  void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false,
+            bool tiled_eval = false) {
     require(batch_capacity > 0, "Batch capacity must be positive.");
     require(method >= 0 && method <= 2, "Method must be 0, 1, or 2.");
     require(network.num_layers > 0 && network.num_layers <= MAX_LAYERS, "Invalid layer count.");
@@ -3767,6 +3823,7 @@ public:
     net_ = &network;
     capacity_ = batch_capacity;
     method_ = method;
+    tiled_eval_ = tiled_eval;
     input_dim_ = network_input_dim(network);
     output_dim_ = network_output_dim(network);
     try {
@@ -3841,7 +3898,7 @@ public:
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
 
     // 요청 샘플 수(count)가 현재 버퍼 용량(capacity_)보다 크면 버퍼 재할당 및 Graph 재캡처
-    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled());
+    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_);
 
     // count == capacity_이면 기본 Graph(instance_), 그보다 작은 마지막 배치면 tail 전용 Graph 선택/캡처
     const cudaGraphExec_t execution = graph_for_count(count);
@@ -4018,6 +4075,20 @@ private:
     }
   }
 
+  void record_eval(const float *lower, const float *lower_c, const float *upper, const float *upper_c,
+                   float *out_lower, float *out_upper, int rows, int count, bool shared_weight) {
+    if (tiled_eval_) {
+      const dim3 grid(count, (rows + batch3d_ordered_tile - 1) / batch3d_ordered_tile);
+      const size_t shared_bytes = 2 * static_cast<size_t>(input_dim_) * sizeof(float);
+      batch3d_eval_tiled_ordered<<<grid, 256, shared_bytes, stream_>>>(lower, lower_c, upper, upper_c, xl_, xu_,
+          out_lower, out_upper, rows, input_dim_, shared_weight);
+    } else {
+      const int grid = blocks(static_cast<size_t>(count) * rows);
+      batch3d_eval<<<grid, 256, 0, stream_>>>(lower, lower_c, upper, upper_c, xl_, xu_,
+          out_lower, out_upper, rows, input_dim_, count, shared_weight);
+    }
+  }
+
   void record_forward(int count) {
     for (int l = 0; l < net_->num_layers; ++l) {
       const auto& layer = layers_[l];
@@ -4037,9 +4108,8 @@ private:
             layer, forward_lower_c_[0], forward_upper_c_[0], forward_lower_c_[1], forward_upper_c_[1],
             1, count, true);
       }
-      batch3d_eval<<<blocks(vectors), 256, 0, stream_>>>(
-          pre_lower, pre_lower_c, pre_upper, pre_upper_c, xl_, xu_, pre_lower_, pre_upper_,
-          layer.rows, input_dim_, count, first);
+      record_eval(pre_lower, pre_lower_c, pre_upper, pre_upper_c,
+                  pre_lower_, pre_upper_, layer.rows, count, first);
       batch3d_relax<<<blocks(vectors), 256, 0, stream_>>>(pre_lower_, pre_upper_, layer, count);
       batch3d_forward_update<<<blocks(vectors * input_dim_), 256, 0, stream_>>>(
           pre_lower, pre_lower_c, pre_upper, pre_upper_c,
@@ -4047,9 +4117,8 @@ private:
           layer, input_dim_, count, first);
     }
     if (method_ == 0) {
-      batch3d_eval<<<blocks(static_cast<size_t>(count) * output_dim_), 256, 0, stream_>>>(
-          forward_lower_[0], forward_lower_c_[0], forward_upper_[0], forward_upper_c_[0],
-          xl_, xu_, final_lower(), final_upper(), output_dim_, input_dim_, count, false);
+      record_eval(forward_lower_[0], forward_lower_c_[0], forward_upper_[0], forward_upper_c_[0],
+                  final_lower(), final_upper(), output_dim_, count, false);
     }
   }
 
@@ -4084,9 +4153,8 @@ private:
         destination = 1 - destination;
       }
       const int grid = blocks(static_cast<size_t>(count) * layer.rows);
-      batch3d_eval<<<grid, 256, 0, stream_>>>(
-          lower, lower_p, upper, upper_p, xl_, xu_, pre_lower_, pre_upper_,
-          layer.rows, input_dim_, count, k == 0);
+      record_eval(lower, lower_p, upper, upper_p,
+                  pre_lower_, pre_upper_, layer.rows, count, k == 0);
       batch3d_relax<<<grid, 256, 0, stream_>>>(pre_lower_, pre_upper_, layer, count);
     }
   }
@@ -4107,9 +4175,8 @@ private:
                            backward_upper_[current], backward_upper_p_[current], output_dim_, l, destination, false, count);
       current = destination;
     }
-    batch3d_eval<<<blocks(static_cast<size_t>(count) * output_dim_), 256, 0, stream_>>>(
-        backward_lower_[current], backward_lower_p_[current], backward_upper_[current], backward_upper_p_[current],
-        xl_, xu_, final_lower(), final_upper(), output_dim_, input_dim_, count, false);
+    record_eval(backward_lower_[current], backward_lower_p_[current], backward_upper_[current], backward_upper_p_[current],
+                final_lower(), final_upper(), output_dim_, count, false);
   }
 
   float *final_lower() const { return output_ + static_cast<size_t>(capacity_) * output_dim_; }
@@ -4117,6 +4184,7 @@ private:
 
   const FullyConnectedNetwork *net_ = nullptr;
   int capacity_ = 0, method_ = 0, input_dim_ = 0, output_dim_ = 0, max_dim_ = 0, max_rows_ = 0;
+  bool tiled_eval_ = false;
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;

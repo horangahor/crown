@@ -3594,6 +3594,59 @@ __global__ void batch2d_forward_eval(const float *lower, const float *lower_c,
   out_upper[vi] = hi;
 }
 
+constexpr int batch2d_eval_tile = 32;
+
+template<bool SampleMajor>
+__global__ void batch2d_eval_tiled_ordered(const float *lower, const float *lower_c,
+                                          const float *upper, const float *upper_c,
+                                          const float *xl, const float *xu, float *out_lower,
+                                          float *out_upper, int rows, int input_dim, int capacity,
+                                          const Batch2DParams *params) {
+  constexpr int tile = batch2d_eval_tile;
+  // Pad the transposed coefficient tiles so neighboring lanes write to separate banks.
+  __shared__ float tile_lower[tile][tile + 1], tile_upper[tile][tile + 1];
+  const int thread = threadIdx.x;
+  const int first_sample = blockIdx.x * tile;
+  const int row = blockIdx.y;
+  const int count = params->count;
+  const int sample = first_sample + thread;
+  const bool evaluates = thread < tile && sample < count;
+  const size_t output_row = static_cast<size_t>(row) * capacity + sample;
+  const size_t source_row = SampleMajor ? static_cast<size_t>(sample) * rows + row : output_row;
+  float lo = evaluates ? lower_c[source_row] : 0.0f;
+  float hi = evaluates ? upper_c[source_row] : 0.0f;
+  for (int start = 0; start < input_dim; start += tile) {
+    const int features = min(tile, input_dim - start);
+    for (int index = thread; index < tile * tile; index += blockDim.x) {
+      const int tile_sample = index / tile;
+      const int feature = index % tile;
+      const int load_sample = first_sample + tile_sample;
+      if (load_sample < count && feature < features) {
+        const size_t load_row = SampleMajor ? static_cast<size_t>(load_sample) * rows + row
+                                           : static_cast<size_t>(row) * capacity + load_sample;
+        const size_t i = load_row * input_dim + start + feature;
+        tile_lower[feature][tile_sample] = lower[i];
+        tile_upper[feature][tile_sample] = upper[i];
+      }
+    }
+    __syncthreads();
+    if (evaluates) {
+      // A warp reads adjacent samples from the 2D input box and preserves each sample's sum order.
+      for (int feature = 0; feature < features; ++feature) {
+        const size_t xi = static_cast<size_t>(start + feature) * capacity + sample;
+        const float lv = tile_lower[feature][thread], uv = tile_upper[feature][thread];
+        lo += pos(lv) * xl[xi] + neg(lv) * xu[xi];
+        hi += pos(uv) * xu[xi] + neg(uv) * xl[xi];
+      }
+    }
+    __syncthreads();
+  }
+  if (evaluates) {
+    out_lower[output_row] = lo;
+    out_upper[output_row] = hi;
+  }
+}
+
 __global__ void batch2d_relax(const float *lower, const float *upper, Batch2DLayer layer,
                             int capacity, const Batch2DParams *params) {
   const size_t elements = static_cast<size_t>(layer.rows) * capacity;
@@ -3915,7 +3968,8 @@ public:
   CrownBatch2DTensorCore& operator=(const CrownBatch2DTensorCore&) = delete;
   ~CrownBatch2DTensorCore() { cleanup(); }
 
-  void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false) {
+  void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false,
+            bool tiled_eval = false) {
     require(batch_capacity > 0, "Batch capacity must be positive.");
     require(method >= 0 && method <= 2, "Method must be 0, 1, or 2.");
     require(network.num_layers > 0 && network.num_layers <= MAX_LAYERS, "Invalid layer count.");
@@ -3935,6 +3989,7 @@ public:
     net_ = &network;
     capacity_ = batch_capacity;
     method_ = method;
+    tiled_eval_ = tiled_eval;
     input_dim_ = network_input_dim(network);
     output_dim_ = network_output_dim(network);
     try {
@@ -4025,7 +4080,7 @@ public:
     require(input && y && lower && upper, "Null batch input/output.");
     for (int s = 0; s < count; ++s)
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
-    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled());
+    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_);
     for (int j = 0; j < input_dim_; ++j)
       for (int s = 0; s < count; ++s)
         host_input_[static_cast<size_t>(j) * capacity_ + s] = input[s].v[j];
@@ -4147,6 +4202,24 @@ private:
     }
   }
 
+  template<bool SampleMajor>
+  void record_eval(const float *lower, const float *lower_c, const float *upper, const float *upper_c,
+                   float *out_lower, float *out_upper, int rows, bool shared_weight) {
+    if (tiled_eval_ && !shared_weight) {
+      const dim3 grid((capacity_ - 1) / batch2d_eval_tile + 1, rows);
+      batch2d_eval_tiled_ordered<SampleMajor><<<grid, 256, 0, stream_>>>(lower, lower_c, upper, upper_c, xl_, xu_,
+          out_lower, out_upper, rows, input_dim_, capacity_, params_);
+    } else if constexpr (SampleMajor) {
+      const int grid = blocks(static_cast<size_t>(capacity_) * rows);
+      batch2d_backward_eval<<<grid, 256, 0, stream_>>>(lower, lower_c, upper, upper_c, xl_, xu_,
+          out_lower, out_upper, rows, input_dim_, capacity_, shared_weight, params_);
+    } else {
+      batch2d_forward_eval<<<matrix_grid(capacity_, rows), dim3(32, 8), 0, stream_>>>(
+          lower, lower_c, upper, upper_c, xl_, xu_, out_lower, out_upper,
+          rows, input_dim_, capacity_, shared_weight, params_);
+    }
+  }
+
   void record_forward() {
     for (int l = 0; l < net_->num_layers; ++l) {
       const auto layer = layers_[l];
@@ -4164,9 +4237,8 @@ private:
             layer, forward_lower_c_[0], forward_upper_c_[0], forward_lower_c_[1], forward_upper_c_[1],
             capacity_, 1, true, params_);
       }
-      batch2d_forward_eval<<<matrix_grid(capacity_, layer.rows), dim3(32, 8), 0, stream_>>>(
-          pre_lower, pre_lower_c, pre_upper, pre_upper_c, xl_, xu_, pre_lower_, pre_upper_,
-          layer.rows, input_dim_, capacity_, first, params_);
+      record_eval<false>(pre_lower, pre_lower_c, pre_upper, pre_upper_c,
+                  pre_lower_, pre_upper_, layer.rows, first);
       batch2d_relax<<<blocks(static_cast<size_t>(capacity_) * layer.rows), 256, 0, stream_>>>(
           pre_lower_, pre_upper_, layer, capacity_, params_);
       batch2d_forward_update<<<blocks(static_cast<size_t>(capacity_) * layer.rows * input_dim_), 256, 0, stream_>>>(
@@ -4175,9 +4247,8 @@ private:
           layer, input_dim_, capacity_, first, params_);
     }
     if (method_ == 0) {
-      batch2d_forward_eval<<<matrix_grid(capacity_, output_dim_), dim3(32, 8), 0, stream_>>>(
-          forward_lower_[0], forward_lower_c_[0], forward_upper_[0], forward_upper_c_[0], xl_, xu_,
-          final_lower(), final_upper(), output_dim_, input_dim_, capacity_, false, params_);
+      record_eval<false>(forward_lower_[0], forward_lower_c_[0], forward_upper_[0], forward_upper_c_[0],
+                  final_lower(), final_upper(), output_dim_, false);
     }
   }
 
@@ -4209,9 +4280,8 @@ private:
         lower_p = backward_lower_p_[destination]; upper_p = backward_upper_p_[destination];
         destination = 1 - destination;
       }
-      batch2d_backward_eval<<<blocks(static_cast<size_t>(capacity_) * layer.rows), 256, 0, stream_>>>(
-          lower, lower_p, upper, upper_p, xl_, xu_, pre_lower_, pre_upper_,
-          layer.rows, input_dim_, capacity_, k == 0, params_);
+      record_eval<true>(lower, lower_p, upper, upper_p,
+                  pre_lower_, pre_upper_, layer.rows, k == 0);
       batch2d_relax<<<blocks(static_cast<size_t>(capacity_) * layer.rows), 256, 0, stream_>>>(
           pre_lower_, pre_upper_, layer, capacity_, params_);
     }
@@ -4234,9 +4304,8 @@ private:
                            backward_upper_[current], backward_upper_p_[current], output_dim_, l, destination, false);
       current = destination;
     }
-    batch2d_backward_eval<<<blocks(static_cast<size_t>(capacity_) * output_dim_), 256, 0, stream_>>>(
-        backward_lower_[current], backward_lower_p_[current], backward_upper_[current], backward_upper_p_[current],
-        xl_, xu_, final_lower(), final_upper(), output_dim_, input_dim_, capacity_, false, params_);
+    record_eval<true>(backward_lower_[current], backward_lower_p_[current], backward_upper_[current], backward_upper_p_[current],
+                final_lower(), final_upper(), output_dim_, false);
   }
 
   float *final_lower() const { return output_ + static_cast<size_t>(capacity_) * output_dim_; }
@@ -4244,6 +4313,7 @@ private:
 
   const FullyConnectedNetwork *net_ = nullptr;
   int capacity_ = 0, method_ = 0, input_dim_ = 0, output_dim_ = 0, max_dim_ = 0, max_rows_ = 0;
+  bool tiled_eval_ = false;
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;

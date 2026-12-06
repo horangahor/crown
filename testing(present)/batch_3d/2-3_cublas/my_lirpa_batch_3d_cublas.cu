@@ -3545,6 +3545,11 @@ struct Batch3DLayer {
   float *alpha_upper = nullptr, *beta_upper = nullptr;
 };
 
+enum class Batch3DEvalKernel { Baseline, Warp, WarpShared, TiledOrdered };
+constexpr int batch3d_eval_warp_size = 32;
+constexpr int batch3d_eval_rows_per_block = 8;
+constexpr int batch3d_ordered_tile = 32;
+
 // Every sample owns a contiguous row-major matrix or vector.
 __global__ void batch3d_input_box(const float *input, float *xl, float *xu,
                                   int input_dim, const Batch3DParams *params) {
@@ -3586,6 +3591,104 @@ __global__ void batch3d_eval(const float *lower, const float *lower_c,
     }
     out_lower[i] = lo;
     out_upper[i] = hi;
+  }
+}
+
+template<bool ShareInput>
+__global__ void batch3d_eval_warp(const float *lower, const float *lower_c,
+                                  const float *upper, const float *upper_c,
+                                  const float *xl, const float *xu, float *out_lower,
+                                  float *out_upper, int rows, int input_dim, bool shared_weight) {
+  extern __shared__ float input_box[];
+  const size_t sample = blockIdx.x;
+  const int lane = threadIdx.x;
+  const int row = blockIdx.y * blockDim.y + threadIdx.y;
+  const float *sample_xl = xl + sample * input_dim;
+  const float *sample_xu = xu + sample * input_dim;
+  if constexpr (ShareInput) {
+    float *tile_xl = input_box;
+    float *tile_xu = input_box + input_dim;
+    const int thread = threadIdx.y * blockDim.x + lane;
+    for (int j = thread; j < input_dim; j += blockDim.x * blockDim.y) {
+      tile_xl[j] = sample_xl[j];
+      tile_xu[j] = sample_xu[j];
+    }
+    __syncthreads();
+    sample_xl = tile_xl;
+    sample_xu = tile_xu;
+  }
+  // All lanes of a warp evaluate one output row and read adjacent features.
+  if (row >= rows) return;
+  const size_t output_row = sample * rows + row;
+  const size_t source_row = shared_weight ? row : output_row;
+  const size_t coefficient_base = source_row * input_dim;
+  float lo = 0.0f, hi = 0.0f;
+  for (int j = lane; j < input_dim; j += batch3d_eval_warp_size) {
+    const float lv = lower[coefficient_base + j], uv = upper[coefficient_base + j];
+    const float xlo = sample_xl[j], xhi = sample_xu[j];
+    lo += pos(lv) * xlo + neg(lv) * xhi;
+    hi += pos(uv) * xhi + neg(uv) * xlo;
+  }
+  for (int offset = batch3d_eval_warp_size / 2; offset > 0; offset /= 2) {
+    lo += __shfl_down_sync(0xffffffffu, lo, offset);
+    hi += __shfl_down_sync(0xffffffffu, hi, offset);
+  }
+  if (lane == 0) {
+    out_lower[output_row] = lower_c[source_row] + lo;
+    out_upper[output_row] = upper_c[source_row] + hi;
+  }
+}
+
+__global__ void batch3d_eval_tiled_ordered(const float *lower, const float *lower_c,
+                                           const float *upper, const float *upper_c,
+                                           const float *xl, const float *xu, float *out_lower,
+                                           float *out_upper, int rows, int input_dim, bool shared_weight) {
+  constexpr int tile = batch3d_ordered_tile;
+  // The extra column keeps the transposed tile writes in distinct shared-memory banks.
+  __shared__ float tile_lower[tile][tile + 1], tile_upper[tile][tile + 1];
+  extern __shared__ float input_box[];
+  const size_t sample = blockIdx.x;
+  const int first_row = blockIdx.y * tile;
+  const int thread = threadIdx.x;
+  for (int j = thread; j < input_dim; j += blockDim.x) {
+    input_box[j] = xl[sample * input_dim + j];
+    input_box[input_dim + j] = xu[sample * input_dim + j];
+  }
+
+  const int row = first_row + thread;
+  const bool evaluates = thread < tile && row < rows;
+  const size_t output_row = sample * rows + row;
+  const size_t source_row = shared_weight ? row : output_row;
+  float lo = evaluates ? lower_c[source_row] : 0.0f;
+  float hi = evaluates ? upper_c[source_row] : 0.0f;
+  for (int start = 0; start < input_dim; start += tile) {
+    const int features = min(tile, input_dim - start);
+    for (int index = thread; index < tile * tile; index += blockDim.x) {
+      const int tile_row = index / tile;
+      const int feature = index % tile;
+      const int load_row = first_row + tile_row;
+      if (load_row < rows && feature < features) {
+        const size_t load_source = shared_weight ? load_row : sample * rows + load_row;
+        const size_t i = load_source * input_dim + start + feature;
+        tile_lower[feature][tile_row] = lower[i];
+        tile_upper[feature][tile_row] = upper[i];
+      }
+    }
+    __syncthreads();
+    if (evaluates) {
+      // Match the baseline's bias-first accumulation in increasing feature order.
+      for (int feature = 0; feature < features; ++feature) {
+        const int j = start + feature;
+        const float lv = tile_lower[feature][thread], uv = tile_upper[feature][thread];
+        lo += pos(lv) * input_box[j] + neg(lv) * input_box[input_dim + j];
+        hi += pos(uv) * input_box[input_dim + j] + neg(uv) * input_box[j];
+      }
+    }
+    __syncthreads();
+  }
+  if (evaluates) {
+    out_lower[output_row] = lo;
+    out_upper[output_row] = hi;
   }
 }
 
@@ -3711,7 +3814,8 @@ public:
   CrownBatch3D& operator=(const CrownBatch3D&) = delete;
   ~CrownBatch3D() { cleanup(); }
 
-  void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false) {
+  void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false,
+            Batch3DEvalKernel eval_kernel = Batch3DEvalKernel::Baseline) {
     require(batch_capacity > 0, "Batch capacity must be positive.");
     require(method >= 0 && method <= 2, "Method must be 0, 1, or 2.");
     require(network.num_layers > 0 && network.num_layers <= MAX_LAYERS, "Invalid layer count.");
@@ -3729,6 +3833,7 @@ public:
     net_ = &network;
     capacity_ = batch_capacity;
     method_ = method;
+    eval_kernel_ = eval_kernel;
     input_dim_ = network_input_dim(network);
     output_dim_ = network_output_dim(network);
     try {
@@ -3812,7 +3917,7 @@ public:
     require(input && y && lower && upper, "Null batch input/output.");
     for (int s = 0; s < count; ++s)
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
-    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled());
+    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), eval_kernel_);
     const cudaGraphExec_t execution = graph_for_count(count);
     const size_t input_row_bytes = static_cast<size_t>(input_dim_) * sizeof(float);
     for (int sample = 0; sample < count; ++sample)
@@ -4006,6 +4111,33 @@ private:
     }
   }
 
+  void record_eval(const float *lower, const float *lower_c, const float *upper, const float *upper_c,
+                   float *out_lower, float *out_upper, int rows, int count, bool shared_weight) {
+    if (eval_kernel_ == Batch3DEvalKernel::Baseline) {
+      const int grid = blocks(static_cast<size_t>(count) * rows);
+      batch3d_eval<<<grid, 256, 0, stream_>>>(lower, lower_c, upper, upper_c, xl_, xu_,
+          out_lower, out_upper, rows, input_dim_, count, shared_weight);
+      return;
+    }
+    if (eval_kernel_ == Batch3DEvalKernel::TiledOrdered) {
+      const dim3 grid(count, (rows + batch3d_ordered_tile - 1) / batch3d_ordered_tile);
+      const size_t shared_bytes = 2 * static_cast<size_t>(input_dim_) * sizeof(float);
+      batch3d_eval_tiled_ordered<<<grid, 256, shared_bytes, stream_>>>(lower, lower_c, upper, upper_c, xl_, xu_,
+          out_lower, out_upper, rows, input_dim_, shared_weight);
+      return;
+    }
+    const dim3 block(batch3d_eval_warp_size, batch3d_eval_rows_per_block);
+    const dim3 grid(count, (rows + batch3d_eval_rows_per_block - 1) / batch3d_eval_rows_per_block);
+    if (eval_kernel_ == Batch3DEvalKernel::WarpShared) {
+      const size_t shared_bytes = 2 * static_cast<size_t>(input_dim_) * sizeof(float);
+      batch3d_eval_warp<true><<<grid, block, shared_bytes, stream_>>>(lower, lower_c, upper, upper_c, xl_, xu_,
+          out_lower, out_upper, rows, input_dim_, shared_weight);
+    } else {
+      batch3d_eval_warp<false><<<grid, block, 0, stream_>>>(lower, lower_c, upper, upper_c, xl_, xu_,
+          out_lower, out_upper, rows, input_dim_, shared_weight);
+    }
+  }
+
   void record_forward(int count) {
     for (int l = 0; l < net_->num_layers; ++l) {
       const auto& layer = layers_[l];
@@ -4025,9 +4157,8 @@ private:
         batch3d_activation<<<blocks(vectors), 256, 0, stream_>>>(
             forward_upper_c_[1], layer.bias, layer.rows, count, ActivationType::Linear);
       }
-      batch3d_eval<<<blocks(vectors), 256, 0, stream_>>>(
-          pre_lower, pre_lower_c, pre_upper, pre_upper_c, xl_, xu_, pre_lower_, pre_upper_,
-          layer.rows, input_dim_, count, first);
+      record_eval(pre_lower, pre_lower_c, pre_upper, pre_upper_c, pre_lower_, pre_upper_,
+                  layer.rows, count, first);
       batch3d_relax<<<blocks(vectors), 256, 0, stream_>>>(pre_lower_, pre_upper_, layer, count);
       batch3d_forward_update<<<blocks(vectors * input_dim_), 256, 0, stream_>>>(
           pre_lower, pre_lower_c, pre_upper, pre_upper_c,
@@ -4035,9 +4166,8 @@ private:
           layer, input_dim_, count, first);
     }
     if (method_ == 0) {
-      batch3d_eval<<<blocks(static_cast<size_t>(count) * output_dim_), 256, 0, stream_>>>(
-          forward_lower_[0], forward_lower_c_[0], forward_upper_[0], forward_upper_c_[0],
-          xl_, xu_, final_lower(), final_upper(), output_dim_, input_dim_, count, false);
+      record_eval(forward_lower_[0], forward_lower_c_[0], forward_upper_[0], forward_upper_c_[0],
+                  final_lower(), final_upper(), output_dim_, count, false);
     }
   }
 
@@ -4074,9 +4204,7 @@ private:
         destination = 1 - destination;
       }
       const int grid = blocks(static_cast<size_t>(count) * layer.rows);
-      batch3d_eval<<<grid, 256, 0, stream_>>>(
-          lower, lower_p, upper, upper_p, xl_, xu_, pre_lower_, pre_upper_,
-          layer.rows, input_dim_, count, k == 0);
+      record_eval(lower, lower_p, upper, upper_p, pre_lower_, pre_upper_, layer.rows, count, k == 0);
       batch3d_relax<<<grid, 256, 0, stream_>>>(pre_lower_, pre_upper_, layer, count);
     }
   }
@@ -4097,9 +4225,8 @@ private:
                            backward_upper_[current], backward_upper_p_[current], output_dim_, l, destination, false, count);
       current = destination;
     }
-    batch3d_eval<<<blocks(static_cast<size_t>(count) * output_dim_), 256, 0, stream_>>>(
-        backward_lower_[current], backward_lower_p_[current], backward_upper_[current], backward_upper_p_[current],
-        xl_, xu_, final_lower(), final_upper(), output_dim_, input_dim_, count, false);
+    record_eval(backward_lower_[current], backward_lower_p_[current], backward_upper_[current],
+                backward_upper_p_[current], final_lower(), final_upper(), output_dim_, count, false);
   }
 
   float *final_lower() const { return output_ + static_cast<size_t>(capacity_) * output_dim_; }
@@ -4107,6 +4234,7 @@ private:
 
   const FullyConnectedNetwork *net_ = nullptr;
   int capacity_ = 0, method_ = 0, input_dim_ = 0, output_dim_ = 0, max_dim_ = 0, max_rows_ = 0;
+  Batch3DEvalKernel eval_kernel_ = Batch3DEvalKernel::Baseline;
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;

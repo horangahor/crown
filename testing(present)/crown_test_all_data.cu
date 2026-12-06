@@ -225,7 +225,7 @@ struct ScopedGpuClockLock {
     }
 };
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     try {
         std::filesystem::create_directories("timing");
         std::filesystem::create_directories("results");
@@ -245,11 +245,10 @@ int main(int argc, char** argv) {
     int         graph_mode   = (argc > 6 && strlen(argv[6]) > 0) ? std::atoi(argv[6]) : 1;
     // graph_mode: 0 = Baseline (No Graph), 1 = CUDA Graph (Separate Infer + Bound), 2 = CUDA Graph (Combined Fused)
     int         max_samples  = (argc > 7 && strlen(argv[7]) > 0) ? std::atoi(argv[7]) : 0; // 0 = all samples // sparse.py의 max_sample 따라한 것
-    int         measure_gpu  = (argc > 8 && strlen(argv[8]) > 0) ? std::atoi(argv[8]) : 1;
-    // measure_gpu: cudaEvent 하드웨어 타이머 측정 제어 시스템 인자
-    // 0 = 비활성화 (Off, 드라이버 오버헤드 0, 최고 속도)
-    // 1 = 마지막 샘플만 1회 측정 (Last sample only, 전체 루프 오버헤드 0초 + 맨 마지막 Pure GPU 시간 리포트, 기본값)
-    // 2 = 매 샘플마다 측정 (All samples, 92만 번 전체 정밀 측정, 호출당 20~50us 드라이버 오버헤드 발생 주의)
+    // Mode 1 defaults to timing every bound call. 0 disables timing, 1 measures the final call.
+    const int measure_gpu = (argc > 8 && strlen(argv[8]) > 0)
+        ? std::atoi(argv[8]) : (graph_mode == 1 ? 2 : 1);
+    const bool collect_gpu_bound = graph_mode == 1 && measure_gpu == 2;
 
     // 1. 모델 로드
     std::cout << "\n=== crown_test_all_data ===" << std::endl;
@@ -270,7 +269,7 @@ int main(int argc, char** argv) {
     // CUDA Graph 초기화 (mode > 0 일 때)
     if (graph_mode > 0) {
         std::cout << "Initializing CUDA Graph engine (mode=" << graph_mode << ")..." << std::endl;
-        init_crown_cuda_graph(*net, method, graph_mode);
+        init_crown_cuda_graph(*net, method, graph_mode, collect_gpu_bound);
         std::cout << "CUDA Graph engine ready." << std::endl;
     }
 
@@ -368,6 +367,7 @@ int main(int argc, char** argv) {
     double time_infer_total   = 0.0;
     double time_bound_total   = 0.0;
     double time_certify_total = 0.0;
+    double bound_gpu_total_ms = 0.0;
 
     // 6. eps x 데이터 이중 루프 (sparse.py sweep() 와 완전히 동일)
     for (double eps : eps_list) {
@@ -383,7 +383,7 @@ int main(int argc, char** argv) {
 
             // 시스템 인자(measure_gpu)에 따라 cudaEvent 측정 여부 제어:
             // 0: 측정 완전 비활성화 (오버헤드 0, 최고 속도)
-            // 1: 마지막 샘플만 1회 측정 (루프 92만 번 동안 오버헤드 0초 + 맨 끝에 Pure GPU 출력 가능, 기본값)
+            // 1: 마지막 샘플만 1회 측정
             // 2: 매 샘플마다 측정 (전수 정밀 프로파일링용, 드라이버 오버헤드 발생)
             bool is_last_sample = (eps == eps_list.back() && i == N - 1);
             bool do_measure = (measure_gpu == 2) || (measure_gpu == 1 && is_last_sample);
@@ -391,7 +391,7 @@ int main(int argc, char** argv) {
             if (graph_mode == 1) {
                 // ── [1] 추론 (CUDA Graph) ─────────────────────────
                 auto t0 = std::chrono::high_resolution_clock::now();
-                run_crown_cuda_graph_infer(dataset[i], y0, do_measure);
+                run_crown_cuda_graph_infer(dataset[i], y0, do_measure && !collect_gpu_bound);
                 auto t1 = std::chrono::high_resolution_clock::now();
                 time_infer_total += std::chrono::duration<double>(t1 - t0).count();
 
@@ -407,6 +407,9 @@ int main(int argc, char** argv) {
                     ++f_count;
                 auto t3 = std::chrono::high_resolution_clock::now();
                 time_certify_total += std::chrono::duration<double>(t3 - t2).count();
+                if (collect_gpu_bound) {
+                    bound_gpu_total_ms += get_crown_cuda_graph_last_gpu_time_ms();
+                }
 
             } else if (graph_mode == 2) {
                 // ── [1+2] 추론 + Bound 통합 런치 (CUDA Graph) ────
@@ -490,6 +493,9 @@ int main(int argc, char** argv) {
 
     auto total_end = std::chrono::high_resolution_clock::now();
     double total_elapsed = std::chrono::duration<double>(total_end - total_start).count();
+    const long long total_calls = static_cast<long long>(N) * eps_list.size();
+    const double avg_bound_gpu_us = collect_gpu_bound ? bound_gpu_total_ms * 1e3 / total_calls : 0.0;
+    const double bound_gpu_us_per_sample_all_eps = collect_gpu_bound ? bound_gpu_total_ms * 1e3 / N : 0.0;
 
     // 7. 최종 결과 출력 (sparse.py 마지막 출력과 동일 포맷)
     std::cout << std::endl;
@@ -546,7 +552,10 @@ int main(int argc, char** argv) {
         // 자세하게 말하면 커널의 개수, 블록 수, 스레드, 메모리 주소까지 모두 하드코딩된 형태라서 항상 커널 시간의 jitter가 상대적으로 적다
         // 그니까 입력 데이터의 연산량, gpu 온도 , 클럭 등을 제외하면 시간을 바꿀만한 변수가 많이 사라진다 보면 됨
         if (graph_mode > 0) { 
-            if (measure_gpu > 0) {
+            if (collect_gpu_bound) {
+                std::cout << "  Mean GPU bound    : " << avg_bound_gpu_us << " us/sample at one epsilon\n";
+                std::cout << "  GPU bound sweep   : " << bound_gpu_us_per_sample_all_eps << " us/sample across all epsilons\n";
+            } else if (measure_gpu > 0) {
                 std::cout << "  Pure GPU Execution: " << std::setw(8) << get_crown_cuda_graph_last_gpu_time_ms() * 1000.0 << " us (last sample)" << std::endl;
             } else {
                 std::cout << "  Pure GPU Execution:   Disabled (measure_gpu=0)" << std::endl;
@@ -576,7 +585,8 @@ int main(int argc, char** argv) {
 
     // 9. 타이밍 로그 CSV에 누적 기록 (실행할 때마다 append)
     {
-        const auto timing_csv = std::filesystem::path("timing") / "timing_log_crown.csv";
+        const auto timing_csv = std::filesystem::path("timing") /
+            (collect_gpu_bound ? "timing_log_crown_cuda_events.csv" : "timing_log_crown.csv");
         // 파일이 없으면 헤더 먼저 작성
         bool write_header = false;
         {
@@ -591,8 +601,7 @@ int main(int argc, char** argv) {
             char time_buf[64];
             std::strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
 
-            // 샘플 1개 × eps 1개당 평균 시간 (µs)
-            long long total_calls = (long long)N * (long long)eps_list.size();
+            // 샘플 1개 × eps 1개당 평균 시간 (ms)
             double avg_infer_ms   = (total_calls > 0) ? time_infer_total   / total_calls * 1e3 : 0.0;
             double avg_bound_ms   = (total_calls > 0) ? time_bound_total   / total_calls * 1e3 : 0.0;
             double avg_certify_ms = (total_calls > 0) ? time_certify_total / total_calls * 1e3 : 0.0;
@@ -600,7 +609,11 @@ int main(int argc, char** argv) {
             if (write_header) {
                 log << "timestamp,method,N,eps_count,"
                     << "total_s,infer_s,bound_s,certify_s,"
-                    << "avg_infer_ms,avg_bound_ms,avg_certify_ms\n";
+                    << "avg_infer_ms,avg_bound_ms,avg_certify_ms";
+                if (collect_gpu_bound) {
+                    log << ",bound_gpu_s,avg_bound_gpu_us,bound_gpu_us_per_sample_all_eps";
+                }
+                log << '\n';
             }
 
             log << std::fixed;
@@ -618,7 +631,12 @@ int main(int argc, char** argv) {
                 << std::setprecision(4) << time_certify_total << ","
                 << std::setprecision(4) << avg_infer_ms       << ","
                 << std::setprecision(4) << avg_bound_ms       << ","
-                << std::setprecision(4) << avg_certify_ms     << "\n";
+                << std::setprecision(4) << avg_certify_ms;
+            if (collect_gpu_bound) {
+                log << std::setprecision(6) << ',' << bound_gpu_total_ms / 1e3
+                    << ',' << avg_bound_gpu_us << ',' << bound_gpu_us_per_sample_all_eps;
+            }
+            log << '\n';
 
             log.close();
         }
@@ -633,4 +651,7 @@ int main(int argc, char** argv) {
     }
     delete net;
     return csv_saved ? 0 : 1;
+} catch (const std::exception& error) {
+    std::cerr << "Error: " << error.what() << '\n';
+    return 1;
 }

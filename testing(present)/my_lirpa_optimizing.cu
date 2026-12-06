@@ -2530,6 +2530,7 @@ public:
   cudaEvent_t ev_start = nullptr; // GPU 커널 순수 하드웨어 시작 시각 기록
   cudaEvent_t ev_stop = nullptr;  // GPU 커널 순수 하드웨어 종료 시각 기록
   float last_gpu_time_ms = 0.0f;  // 마지막 GPU 실행 시간 (ms)
+  bool capture_bound_timing = false;
 
   int in_dim = 0;   // 신경망 입력 차원 (예: 256)
   int out_dim = 0;  // 신경망 출력 차원 (예: 16)
@@ -2616,9 +2617,11 @@ public:
   // 1. 캡처된 graph는 고정 주소 바인딩 방식(읽고 쓰는 메모리 주소 자체가 하드코딩 됨)
   // 그래프 외부에서 다른 함수가 g_pool을 사용하거나 덮어쓸 때 이미 녹화된 그래프가 오염된 데이터를 읽을 수 있음
   // 2. 기존 graph로 캡처하지 않은 bound 계산을 위해 분리
-  void init(const FullyConnectedNetwork& net, int method, int mode = 1) {
+  void init(const FullyConnectedNetwork& net, int method, int mode = 1,
+            bool measure_bound_inside_graph = false) {
     if (initialized) cleanup();
     current_method = method;
+    capture_bound_timing = measure_bound_inside_graph;
     last_uploaded_x_addr = nullptr;
     in_dim = network_input_dim(net); // 256
     out_dim = network_output_dim(net); // 16 고정
@@ -2628,8 +2631,12 @@ public:
 
     // Stream 생성
     cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-    cudaEventCreate(&ev_start);
-    cudaEventCreate(&ev_stop);
+    const auto start_status = cudaEventCreate(&ev_start);
+    const auto stop_status = cudaEventCreate(&ev_stop);
+    if (capture_bound_timing) {
+      check_bound_timing(start_status, "create start event");
+      check_bound_timing(stop_status, "create stop event");
+    }
 
     // H2D, D2H memcpy 용 메모리
     cudaMalloc(&d_x0, sizeof(Vector));
@@ -2823,18 +2830,22 @@ public:
       last_uploaded_x_addr = &x0;
     }
 
-    if (measure && ev_start && ev_stop) cudaEventRecord(ev_start, stream);
-    cudaGraphLaunch(instance_bound, stream); 
-    if (measure && ev_start && ev_stop) cudaEventRecord(ev_stop, stream);
+    const bool record_outside_graph = measure && ev_start && ev_stop && !capture_bound_timing;
+    if (record_outside_graph) cudaEventRecord(ev_start, stream);
+    const auto launch_status = cudaGraphLaunch(instance_bound, stream);
+    if (capture_bound_timing) check_bound_timing(launch_status, "launch graph");
+    if (record_outside_graph) cudaEventRecord(ev_stop, stream);
 
     // 이것도 16개 노드 * 두개의 바운드 해서 총 32 (* 4byte)만 딱 가져오려고
     const size_t out_bytes = sizeof(int) + (size_t)out_dim * sizeof(float);
     cudaMemcpyAsync(h_final_lower, d_final_lower, out_bytes, cudaMemcpyDeviceToHost, stream);
     cudaMemcpyAsync(h_final_upper, d_final_upper, out_bytes, cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    const auto sync_status = cudaStreamSynchronize(stream);
+    if (capture_bound_timing) check_bound_timing(sync_status, "synchronize stream");
 
     if (measure && ev_start && ev_stop) {
-      cudaEventElapsedTime(&last_gpu_time_ms, ev_start, ev_stop);
+      const auto timing_status = cudaEventElapsedTime(&last_gpu_time_ms, ev_start, ev_stop);
+      if (capture_bound_timing) check_bound_timing(timing_status, "read elapsed time");
     }
     lb.n = out_dim;
     ub.n = out_dim;
@@ -2872,6 +2883,12 @@ public:
   }
 
 private:
+  static void check_bound_timing(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess) {
+      throw std::runtime_error(std::string("Bound GPU timing: ") + operation + ": " + cudaGetErrorString(status));
+    }
+  }
+
   // 추론 커널
   void record_infer_kernels(const FullyConnectedNetwork &net) {
     if (net.num_layers == 1) { // 가중치 레이어가 한 개인 경우 바로 추론 시작
@@ -3238,12 +3255,19 @@ private:
       std::cerr << "cudaStreamBeginCapture (bound) failed: " << cudaGetErrorString(err) << std::endl;
       return;
     }
+    // Match the batch timer: bracket just the bound kernels inside the graph.
+    if (capture_bound_timing) {
+      check_bound_timing(cudaEventRecordWithFlags(ev_start, stream, cudaEventRecordExternal), "record start event");
+    }
     if (method == 0) {
       record_forward_bound_kernels(net, true);  // Forward
     } else if(method == 1) {
       record_backward_bound_kernels(net);       // Backward
     } else {
       record_backward_only_bound_kernels(net); // backward_only 
+    }
+    if (capture_bound_timing) {
+      check_bound_timing(cudaEventRecordWithFlags(ev_stop, stream, cudaEventRecordExternal), "record stop event");
     }
     err = cudaStreamEndCapture(stream, &graph_bound); 
     if (err != cudaSuccess) {
@@ -3289,8 +3313,9 @@ private:
 static CrownCUDAGraphManager g_crown_graph;
 
 // initiate
-void init_crown_cuda_graph(const FullyConnectedNetwork& net, int method, int mode = 1) {
-  g_crown_graph.init(net, method, mode);
+void init_crown_cuda_graph(const FullyConnectedNetwork& net, int method, int mode = 1,
+                           bool measure_bound_inside_graph = false) {
+  g_crown_graph.init(net, method, mode, measure_bound_inside_graph);
 }
 
 // 오차 범위(eps) 변경
