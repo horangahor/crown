@@ -3536,12 +3536,18 @@ struct Batch3DParams {
   float eps;
 };
 
+struct Batch3DCsr {
+  const int *row_offsets = nullptr, *column_indices = nullptr;
+  const float *values = nullptr;
+};
+
 struct Batch3DLayer {
   int rows = 0, cols = 0;
   ActivationType activation = ActivationType::Linear;
   float *weight = nullptr, *positive = nullptr, *negative = nullptr, *bias = nullptr;
   float *alpha_lower = nullptr, *beta_lower = nullptr;
   float *alpha_upper = nullptr, *beta_upper = nullptr;
+  Batch3DCsr csr{}, transposed_csr{};
 };
 
 // Every sample owns a contiguous row-major matrix or vector.
@@ -3745,17 +3751,24 @@ __global__ void batch3d_identity(float *lower, float *upper, float *lower_p, flo
 }
 
 
+template<bool UseCsr>
 __global__ void batch3d_infer_fp32(Batch3DLayer layer, const float *input, float *output, int count) {
   const int row = blockIdx.x * blockDim.x + threadIdx.x;
   if (row >= layer.rows) return;
   for (size_t sample = blockIdx.z; sample < count; sample += gridDim.z) {
     float sum = layer.bias[row];
-    for (int k = 0; k < layer.cols; ++k)
-      sum += layer.weight[static_cast<size_t>(row) * layer.cols + k] * input[sample * layer.cols + k];
+    const int begin = UseCsr ? layer.csr.row_offsets[row] : 0;
+    const int end = UseCsr ? layer.csr.row_offsets[row + 1] : layer.cols;
+    for (int entry = begin; entry < end; ++entry) {
+      const int k = UseCsr ? layer.csr.column_indices[entry] : entry;
+      const float w = UseCsr ? layer.csr.values[entry] : layer.weight[static_cast<size_t>(row) * layer.cols + k];
+      sum += w * input[sample * layer.cols + k];
+    }
     output[sample * layer.rows + row] = sum;
   }
 }
 
+template<bool UseCsr>
 __global__ void batch3d_forward_fp32(Batch3DLayer layer, const float *lower, const float *upper,
                                      float *out_lower, float *out_upper,
                                      int columns, int count, bool add_bias) {
@@ -3764,10 +3777,21 @@ __global__ void batch3d_forward_fp32(Batch3DLayer layer, const float *lower, con
   if (row >= layer.rows || column >= columns) return;
   for (size_t sample = blockIdx.z; sample < count; sample += gridDim.z) {
     float lo = add_bias ? layer.bias[row] : 0.0f, hi = lo;
-    for (int k = 0; k < layer.cols; ++k) {
-      const size_t wi = static_cast<size_t>(row) * layer.cols + k;
+    const int begin = UseCsr ? layer.csr.row_offsets[row] : 0;
+    const int end = UseCsr ? layer.csr.row_offsets[row + 1] : layer.cols;
+    for (int entry = begin; entry < end; ++entry) {
+      const int k = UseCsr ? layer.csr.column_indices[entry] : entry;
       const size_t ai = (sample * layer.cols + k) * columns + column;
-      const float wp = layer.positive[wi], wn = layer.negative[wi];
+      float wp, wn;
+      if constexpr (UseCsr) {
+        const float weight = layer.csr.values[entry];
+        wp = pos(weight);
+        wn = neg(weight);
+      } else {
+        const size_t wi = static_cast<size_t>(row) * layer.cols + k;
+        wp = layer.positive[wi];
+        wn = layer.negative[wi];
+      }
       lo += wp * lower[ai] + wn * upper[ai];
       hi += wp * upper[ai] + wn * lower[ai];
     }
@@ -3777,6 +3801,7 @@ __global__ void batch3d_forward_fp32(Batch3DLayer layer, const float *lower, con
   }
 }
 
+template<bool UseCsr>
 __global__ void batch3d_backward_fp32(Batch3DLayer layer, const float *lower, const float *upper,
                                       float *out_lower, float *out_upper, int rows, int count) {
   const int column = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3785,9 +3810,14 @@ __global__ void batch3d_backward_fp32(Batch3DLayer layer, const float *lower, co
   for (size_t sample = blockIdx.z; sample < count; sample += gridDim.z) {
     const size_t matrix_row = sample * rows + row;
     float lo = 0.0f, hi = 0.0f;
-    for (int k = 0; k < layer.rows; ++k) {
+    // One row of the transposed CSR holds the nonzeros for this output column.
+    const auto csr = layer.transposed_csr;
+    const int begin = UseCsr ? csr.row_offsets[column] : 0;
+    const int end = UseCsr ? csr.row_offsets[column + 1] : layer.rows;
+    for (int entry = begin; entry < end; ++entry) {
+      const int k = UseCsr ? csr.column_indices[entry] : entry;
       const float lv = lower[matrix_row * layer.rows + k], uv = upper[matrix_row * layer.rows + k];
-      const float w = layer.weight[static_cast<size_t>(k) * layer.cols + column];
+      const float w = UseCsr ? csr.values[entry] : layer.weight[static_cast<size_t>(k) * layer.cols + column];
       if (lv != 0.0f) lo += lv * w;
       if (uv != 0.0f) hi += uv * w;
     }
@@ -3805,7 +3835,7 @@ public:
   ~CrownBatch3D() { cleanup(); }
 
   void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false,
-            bool tiled_eval = false) {
+            bool tiled_eval = false, bool use_csr = false) {
     require(batch_capacity > 0, "Batch capacity must be positive.");
     require(method >= 0 && method <= 2, "Method must be 0, 1, or 2.");
     require(network.num_layers > 0 && network.num_layers <= MAX_LAYERS, "Invalid layer count.");
@@ -3824,6 +3854,7 @@ public:
     capacity_ = batch_capacity;
     method_ = method;
     tiled_eval_ = tiled_eval;
+    use_csr_ = use_csr;
     input_dim_ = network_input_dim(network);
     output_dim_ = network_output_dim(network);
     try {
@@ -3839,23 +3870,28 @@ public:
         max_dim_ = std::max(max_dim_, std::max(layer.rows, layer.cols));
         max_rows_ = std::max(max_rows_, layer.rows);
         const size_t elements = static_cast<size_t>(layer.rows) * layer.cols;
-        layer.weight = allocate(elements);
-        layer.positive = allocate(elements);
-        layer.negative = allocate(elements);
-        layer.bias = allocate(layer.rows);
         std::vector<float> weight(elements);
-        std::vector<float> positive(elements), negative(elements);
         for (int r = 0; r < layer.rows; ++r) {
           for (int c = 0; c < layer.cols; ++c) {
             const size_t i = static_cast<size_t>(r) * layer.cols + c;
             weight[i] = network.W[l].a[r][c];
+          }
+        }
+        // Layer initialization and relaxation still read the original dense weights.
+        layer.weight = upload(weight);
+        if (use_csr_) {
+          layer.csr = upload_csr(layer.rows, layer.cols, weight, false);
+          if (method_ != 0) layer.transposed_csr = upload_csr(layer.rows, layer.cols, weight, true);
+        } else {
+          std::vector<float> positive(elements), negative(elements);
+          for (size_t i = 0; i < elements; ++i) {
             positive[i] = pos(weight[i]);
             negative[i] = neg(weight[i]);
           }
+          layer.positive = upload(positive);
+          layer.negative = upload(negative);
         }
-        check(cudaMemcpy(layer.weight, weight.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
-        check(cudaMemcpy(layer.positive, positive.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
-        check(cudaMemcpy(layer.negative, negative.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
+        layer.bias = allocate(layer.rows);
         check(cudaMemcpy(layer.bias, network.b[l].v, layer.rows * sizeof(float), cudaMemcpyHostToDevice));
         const size_t vectors = static_cast<size_t>(capacity_) * layer.rows;
         layer.alpha_lower = allocate(vectors); layer.beta_lower = allocate(vectors);
@@ -3898,7 +3934,7 @@ public:
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
 
     // 요청 샘플 수(count)가 현재 버퍼 용량(capacity_)보다 크면 버퍼 재할당 및 Graph 재캡처
-    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_);
+    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_, use_csr_);
 
     // count == capacity_이면 기본 Graph(instance_), 그보다 작은 마지막 배치면 tail 전용 Graph 선택/캡처
     const cudaGraphExec_t execution = graph_for_count(count);
@@ -3955,7 +3991,7 @@ public:
     if (tail_instance_) cudaGraphExecDestroy(tail_instance_);
     if (graph_) cudaGraphDestroy(graph_);
     phase_timer_.reset();
-    for (float *ptr : allocations_) cudaFree(ptr);
+    for (void *ptr : allocations_) cudaFree(ptr);
     if (params_) cudaFree(params_);
     if (host_input_) cudaFreeHost(host_input_);
     if (host_output_) cudaFreeHost(host_output_);
@@ -4016,14 +4052,40 @@ private:
 
 
 
-  float *allocate(size_t elements) {
-    require(elements <= std::numeric_limits<size_t>::max() / sizeof(float), "Allocation size overflow.");
-    float *ptr = nullptr;
-    check(cudaMalloc(reinterpret_cast<void**>(&ptr), elements * sizeof(float)));
+  template<class T = float>
+  T *allocate(size_t elements) {
+    require(elements <= std::numeric_limits<size_t>::max() / sizeof(T), "Allocation size overflow.");
+    T *ptr = nullptr;
+    check(cudaMalloc(reinterpret_cast<void**>(&ptr), elements * sizeof(T)));
     try { allocations_.push_back(ptr); }
     catch (...) { cudaFree(ptr); throw; }
-    allocated_bytes_ += elements * sizeof(float);
+    allocated_bytes_ += elements * sizeof(T);
     return ptr;
+  }
+  template<class T>
+  T *upload(const std::vector<T>& values) {
+    if (values.empty()) return nullptr;
+    T *device = allocate<T>(values.size());
+    check(cudaMemcpy(device, values.data(), values.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return device;
+  }
+
+  Batch3DCsr upload_csr(int rows, int cols, const std::vector<float>& weight, bool transpose) {
+    std::vector<int> offsets{0}, indices;
+    std::vector<float> values;
+    const int csr_rows = transpose ? cols : rows;
+    const int csr_cols = transpose ? rows : cols;
+    for (int row = 0; row < csr_rows; ++row) {
+      for (int col = 0; col < csr_cols; ++col) {
+        const size_t i = transpose ? static_cast<size_t>(col) * cols + row : static_cast<size_t>(row) * cols + col;
+        const float w = weight[i];
+        if (w == 0.0f) continue;
+        indices.push_back(col);
+        values.push_back(w);
+      }
+      offsets.push_back(static_cast<int>(indices.size()));
+    }
+    return {upload(offsets), upload(indices), upload(values)};
   }
   static int blocks(size_t elements) {
     return static_cast<int>(std::min<size_t>((elements + 255) / 256, 65535));
@@ -4067,7 +4129,10 @@ private:
       float *destination = l == net_->num_layers - 1 ? output_ : inference_[l % 2];
       const float *bias = layer.bias;
       const dim3 grid((layer.rows + 255) / 256, 1, sample_grid(count));
-      batch3d_infer_fp32<<<grid, 256, 0, stream_>>>(layer, current, destination, count);
+      if (use_csr_)
+        batch3d_infer_fp32<true><<<grid, 256, 0, stream_>>>(layer, current, destination, count);
+      else
+        batch3d_infer_fp32<false><<<grid, 256, 0, stream_>>>(layer, current, destination, count);
       bias = nullptr;
       batch3d_activation<<<blocks(static_cast<size_t>(layer.rows) * count), 256, 0, stream_>>>(
           destination, bias, layer.rows, count, layer.activation);
@@ -4098,13 +4163,11 @@ private:
       const float *pre_lower_c = first ? layer.bias : forward_lower_c_[1];
       const float *pre_upper_c = first ? layer.bias : forward_upper_c_[1];
       const size_t vectors = static_cast<size_t>(layer.rows) * count;
-      if (!first) {
-        const dim3 matrix_grid((input_dim_ + 31) / 32, (layer.rows + 7) / 8, sample_grid(count));
-        const dim3 vector_grid(1, (layer.rows + 255) / 256, sample_grid(count));
-        batch3d_forward_fp32<<<matrix_grid, dim3(32, 8), 0, stream_>>>(
+      if (!first) { // 0층이면 생략 (선형식 구하는 과정을)
+        record_forward_matmul( // WA 구하는 곳
             layer, forward_lower_[0], forward_upper_[0], forward_lower_[1], forward_upper_[1],
             input_dim_, count, false);
-        batch3d_forward_fp32<<<vector_grid, dim3(1, 256), 0, stream_>>>(
+        record_forward_matmul( // Wc + b 구하는 곳
             layer, forward_lower_c_[0], forward_upper_c_[0], forward_lower_c_[1], forward_upper_c_[1],
             1, count, true);
       }
@@ -4122,6 +4185,18 @@ private:
     }
   }
 
+  void record_forward_matmul(const Batch3DLayer& layer, const float *lower, const float *upper,
+                             float *out_lower, float *out_upper, int columns, int count, bool add_bias) {
+    const dim3 block = add_bias ? dim3(1, 256) : dim3(32, 8);
+    const dim3 grid((columns + block.x - 1) / block.x, (layer.rows + block.y - 1) / block.y, sample_grid(count));
+    if (use_csr_)
+      batch3d_forward_fp32<true><<<grid, block, 0, stream_>>>(
+          layer, lower, upper, out_lower, out_upper, columns, count, add_bias);
+    else
+      batch3d_forward_fp32<false><<<grid, block, 0, stream_>>>(
+          layer, lower, upper, out_lower, out_upper, columns, count, add_bias);
+  }
+
   void record_backward_step(const float *lower, const float *lower_p,
                             const float *upper, const float *upper_p,
                             int rows, int layer_index, int destination, bool shared_weight, int count) {
@@ -4130,8 +4205,12 @@ private:
     batch3d_coeff<<<blocks(vectors * layer.rows), 256, 0, stream_>>>(
         lower, upper, coeff_lower_, coeff_upper_, layer, rows, count, shared_weight);
     const dim3 grid((layer.cols + 31) / 32, (rows + 7) / 8, sample_grid(count));
-    batch3d_backward_fp32<<<grid, dim3(32, 8), 0, stream_>>>(
-        layer, coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], rows, count);
+    if (use_csr_)
+      batch3d_backward_fp32<true><<<grid, dim3(32, 8), 0, stream_>>>(
+          layer, coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], rows, count);
+    else
+      batch3d_backward_fp32<false><<<grid, dim3(32, 8), 0, stream_>>>(
+          layer, coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], rows, count);
     batch3d_terms<<<blocks(static_cast<size_t>(count) * layer.rows), 256, 0, stream_>>>(
         layer, term_positive_, term_negative_, count);
     batch3d_backward_bias<<<blocks(vectors), 256, 0, stream_>>>(
@@ -4185,6 +4264,7 @@ private:
   const FullyConnectedNetwork *net_ = nullptr;
   int capacity_ = 0, method_ = 0, input_dim_ = 0, output_dim_ = 0, max_dim_ = 0, max_rows_ = 0;
   bool tiled_eval_ = false;
+  bool use_csr_ = false;
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;
@@ -4194,7 +4274,7 @@ private:
   int tail_count_ = 0;
   Batch3DParams *params_ = nullptr;
   std::array<Batch3DLayer, MAX_LAYERS> layers_{};
-  std::vector<float*> allocations_;
+  std::vector<void*> allocations_;
   float *host_input_ = nullptr, *host_output_ = nullptr;
   float *input_ = nullptr, *xl_ = nullptr, *xu_ = nullptr, *output_ = nullptr;
   float *inference_[2]{}, *pre_lower_ = nullptr, *pre_upper_ = nullptr;

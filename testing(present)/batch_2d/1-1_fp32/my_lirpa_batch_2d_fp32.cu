@@ -3425,6 +3425,11 @@ struct Batch2DParams {
   float eps;
 };
 
+struct Batch2DCsr {
+  const int *row_offsets = nullptr, *column_indices = nullptr;
+  const float *values = nullptr;
+};
+
 struct Batch2DLayer {
   int rows = 0;
   int cols = 0;
@@ -3432,7 +3437,85 @@ struct Batch2DLayer {
   float *weight = nullptr, *positive = nullptr, *negative = nullptr, *bias = nullptr;
   float *alpha_lower = nullptr, *beta_lower = nullptr;
   float *alpha_upper = nullptr, *beta_upper = nullptr;
+  Batch2DCsr csr{}, transposed_csr{};
 };
+
+constexpr int batch2d_csr_threads = 128;
+
+__global__ void batch2d_infer_csr(Batch2DLayer layer, const float *input, float *output,
+                                 int capacity, const Batch2DParams *params) {
+  const int sample = blockIdx.x * blockDim.x + threadIdx.x;
+  const int row = blockIdx.y * blockDim.y + threadIdx.y;
+  if (sample >= params->count || row >= layer.rows) return;
+  float sum = layer.bias[row];
+  for (int entry = layer.csr.row_offsets[row]; entry < layer.csr.row_offsets[row + 1]; ++entry) {
+    const size_t i = static_cast<size_t>(layer.csr.column_indices[entry]) * capacity + sample;
+    sum = fmaf(layer.csr.values[entry], input[i], sum);
+  }
+  output[static_cast<size_t>(row) * capacity + sample] =
+      layer.activation == ActivationType::Relu ? relu(sum) : sum;
+}
+
+__device__ __forceinline__ void batch2d_update_csr_bound(float& lo, float& hi, float weight,
+                                                         float lower, float upper) {
+  // Match the dense Forward path's per-column product, then add in input-column order.
+  const float low_value = weight > 0.0f ? lower : upper;
+  const float high_value = weight > 0.0f ? upper : lower;
+  lo = __fadd_rn(lo, __fmul_rn(weight, low_value));
+  hi = __fadd_rn(hi, __fmul_rn(weight, high_value));
+}
+
+__device__ __forceinline__ void batch2d_forward_csr_scalar(Batch2DLayer layer, const float *lower,
+                                                           const float *upper, float *out_lower, float *out_upper,
+                                                           int row, size_t column, int stride, float initial) {
+  float lo = initial, hi = initial;
+  for (int entry = layer.csr.row_offsets[row]; entry < layer.csr.row_offsets[row + 1]; ++entry) {
+    const size_t i = static_cast<size_t>(layer.csr.column_indices[entry]) * stride + column;
+    batch2d_update_csr_bound(lo, hi, layer.csr.values[entry], lower[i], upper[i]);
+  }
+  const size_t oi = static_cast<size_t>(row) * stride + column;
+  out_lower[oi] = lo;
+  out_upper[oi] = hi;
+}
+
+template<bool Vectorized>
+__global__ void batch2d_forward_csr(Batch2DLayer layer, const float *lower, const float *upper,
+                                   float *out_lower, float *out_upper, int stride, int columns_per_sample,
+                                   bool add_bias, const Batch2DParams *params) {
+  constexpr int width = Vectorized ? 4 : 1;
+  const int row = blockIdx.x;
+  // Put neighboring output rows on the same column tile to reuse coefficient loads in cache.
+  const size_t tile = static_cast<size_t>(blockIdx.z) * gridDim.y + blockIdx.y;
+  const size_t column = (tile * batch2d_csr_threads + threadIdx.x) * width;
+  const size_t columns = static_cast<size_t>(params->count) * columns_per_sample;
+  if (column >= columns) return;
+  const float initial = add_bias ? layer.bias[row] : 0.0f;
+
+  if constexpr (Vectorized) {
+    if (column + 4 <= columns) {
+      float4 lo = make_float4(initial, initial, initial, initial);
+      float4 hi = lo;
+      for (int entry = layer.csr.row_offsets[row]; entry < layer.csr.row_offsets[row + 1]; ++entry) {
+        const size_t i = static_cast<size_t>(layer.csr.column_indices[entry]) * stride + column;
+        const auto x = *reinterpret_cast<const float4*>(lower + i);
+        const auto y = *reinterpret_cast<const float4*>(upper + i);
+        const float w = layer.csr.values[entry];
+        batch2d_update_csr_bound(lo.x, hi.x, w, x.x, y.x);
+        batch2d_update_csr_bound(lo.y, hi.y, w, x.y, y.y);
+        batch2d_update_csr_bound(lo.z, hi.z, w, x.z, y.z);
+        batch2d_update_csr_bound(lo.w, hi.w, w, x.w, y.w);
+      }
+      const size_t oi = static_cast<size_t>(row) * stride + column;
+      *reinterpret_cast<float4*>(out_lower + oi) = lo;
+      *reinterpret_cast<float4*>(out_upper + oi) = hi;
+      return;
+    }
+  }
+
+  const size_t end = min(column + width, columns);
+  for (size_t i = column; i < end; ++i)
+    batch2d_forward_csr_scalar(layer, lower, upper, out_lower, out_upper, row, i, stride, initial);
+}
 
 // Feature-major vectors [features, capacity] turn inference into W * X.
 __global__ void batch2d_input_box(const float *input, float *xl, float *xu,
@@ -3682,6 +3765,82 @@ __global__ void batch2d_backward_matmul(const float *lower, const float *upper,
   }
 }
 
+constexpr int batch2d_backward_tile = 32;
+constexpr int batch2d_backward_columns = 8;
+
+__global__ void batch2d_coeff_transposed(const float *lower, const float *upper,
+                                        float *out_lower, float *out_upper, Batch2DLayer layer,
+                                        int rows, int capacity, bool shared_weight,
+                                        const Batch2DParams *params) {
+  constexpr int tile = batch2d_backward_tile;
+  __shared__ float lo[tile][tile + 1], hi[tile][tile + 1];
+  const size_t total_rows = static_cast<size_t>(params->count) * rows;
+  const int first_feature = blockIdx.x * tile;
+  const int input_feature = first_feature + threadIdx.x;
+  for (size_t base = static_cast<size_t>(blockIdx.y) * tile; base < total_rows;
+       base += static_cast<size_t>(gridDim.y) * tile) {
+    for (int local = threadIdx.y; local < tile; local += blockDim.y) {
+      const size_t row = base + local;
+      if (row >= total_rows || input_feature >= layer.rows) continue;
+      const size_t source_row = shared_weight ? row % rows : row;
+      const size_t ai = source_row * layer.rows + input_feature;
+      const size_t vi = static_cast<size_t>(input_feature) * capacity + row / rows;
+      const float lv = lower[ai], uv = upper[ai];
+      lo[local][threadIdx.x] = lv > 0.0f ? lv * layer.alpha_lower[vi] : lv * layer.alpha_upper[vi];
+      hi[local][threadIdx.x] = uv > 0.0f ? uv * layer.alpha_upper[vi] : uv * layer.alpha_lower[vi];
+    }
+    __syncthreads();
+    const size_t row = base + threadIdx.x;
+    for (int local = threadIdx.y; local < tile; local += blockDim.y) {
+      const int feature = first_feature + local;
+      if (row >= total_rows || feature >= layer.rows) continue;
+      // Store the coefficient tile feature-major for contiguous reads in the CSR dot products.
+      const size_t i = static_cast<size_t>(feature) * total_rows + row;
+      out_lower[i] = lo[threadIdx.x][local];
+      out_upper[i] = hi[threadIdx.x][local];
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void batch2d_backward_csr(const float *lower, const float *upper,
+                                     float *out_lower, float *out_upper, Batch2DCsr weight,
+                                     int columns, int rows, const Batch2DParams *params) {
+  constexpr int tile = batch2d_backward_tile;
+  constexpr int tile_cols = batch2d_backward_columns;
+  __shared__ float lo[tile_cols][tile + 1], hi[tile_cols][tile + 1];
+  const int first_column = blockIdx.x * tile_cols;
+  const int column = first_column + threadIdx.y;
+  const size_t total_rows = static_cast<size_t>(params->count) * rows;
+  for (size_t base = static_cast<size_t>(blockIdx.y) * tile; base < total_rows;
+       base += static_cast<size_t>(gridDim.y) * tile) {
+    const size_t row = base + threadIdx.x;
+    if (row < total_rows && column < columns) {
+      float lower_sum = 0.0f, upper_sum = 0.0f;
+      for (int entry = weight.row_offsets[column]; entry < weight.row_offsets[column + 1]; ++entry) {
+        const size_t i = static_cast<size_t>(weight.column_indices[entry]) * total_rows + row;
+        const float lv = lower[i], uv = upper[i], w = weight.values[entry];
+        if (lv != 0.0f) lower_sum = fmaf(lv, w, lower_sum);
+        if (uv != 0.0f) upper_sum = fmaf(uv, w, upper_sum);
+      }
+      lo[threadIdx.y][threadIdx.x] = lower_sum;
+      hi[threadIdx.y][threadIdx.x] = upper_sum;
+    }
+    __syncthreads();
+    const int local_col = threadIdx.x % tile_cols;
+    const int local_row = threadIdx.y * (tile / tile_cols) + threadIdx.x / tile_cols;
+    const size_t output_row = base + local_row;
+    const int output_col = first_column + local_col;
+    if (output_row < total_rows && output_col < columns) {
+      // Downstream propagation and bound evaluation still consume sample-major matrices.
+      const size_t oi = output_row * columns + output_col;
+      out_lower[oi] = lo[local_col][local_row];
+      out_upper[oi] = hi[local_col][local_row];
+    }
+    __syncthreads();
+  }
+}
+
 __global__ void batch2d_terms(Batch2DLayer layer, float *positive, float *negative,
                             int capacity, const Batch2DParams *params) {
   const size_t elements = static_cast<size_t>(layer.rows) * capacity;
@@ -3767,7 +3926,7 @@ public:
   ~CrownBatch2DFP32() { cleanup(); }
 
   void init(const FullyConnectedNetwork& network, int batch_capacity, int method, bool measure_phases = false,
-            bool tiled_eval = false) {
+            bool tiled_eval = false, bool use_csr = false) {
     require(batch_capacity > 0, "Batch capacity must be positive.");
     require(method >= 0 && method <= 2, "Method must be 0, 1, or 2.");
     require(network.num_layers > 0 && network.num_layers <= MAX_LAYERS, "Invalid layer count.");
@@ -3788,6 +3947,7 @@ public:
     capacity_ = batch_capacity;
     method_ = method;
     tiled_eval_ = tiled_eval;
+    use_csr_ = use_csr;
     input_dim_ = network_input_dim(network);
     output_dim_ = network_output_dim(network);
     try {
@@ -3804,21 +3964,27 @@ public:
         max_rows_ = std::max(max_rows_, layer.rows);
         const size_t elements = static_cast<size_t>(layer.rows) * layer.cols;
         layer.weight = allocate(elements);
-        layer.positive = allocate(elements);
-        layer.negative = allocate(elements);
         layer.bias = allocate(layer.rows);
-        std::vector<float> weight(elements), positive(elements), negative(elements);
+        std::vector<float> weight(elements);
         for (int r = 0; r < layer.rows; ++r) {
           for (int c = 0; c < layer.cols; ++c) {
             const size_t i = static_cast<size_t>(r) * layer.cols + c;
             weight[i] = network.W[l].a[r][c];
-            positive[i] = pos(weight[i]);
-            negative[i] = neg(weight[i]);
           }
         }
         check(cudaMemcpy(layer.weight, weight.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
-        check(cudaMemcpy(layer.positive, positive.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
-        check(cudaMemcpy(layer.negative, negative.data(), elements * sizeof(float), cudaMemcpyHostToDevice));
+        if (use_csr_) {
+          layer.csr = upload_csr(layer.rows, layer.cols, weight, false);
+          if (method_ != 0) layer.transposed_csr = upload_csr(layer.rows, layer.cols, weight, true);
+        } else {
+          std::vector<float> positive(elements), negative(elements);
+          for (size_t i = 0; i < elements; ++i) {
+            positive[i] = pos(weight[i]);
+            negative[i] = neg(weight[i]);
+          }
+          layer.positive = upload(positive);
+          layer.negative = upload(negative);
+        }
         check(cudaMemcpy(layer.bias, network.b[l].v, layer.rows * sizeof(float), cudaMemcpyHostToDevice));
         const size_t vectors = static_cast<size_t>(capacity_) * layer.rows;
         layer.alpha_lower = allocate(vectors); layer.beta_lower = allocate(vectors);
@@ -3875,7 +4041,7 @@ public:
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
 
     // 요청 샘플 수(count)가 현재 버퍼 용량(capacity_)보다 크면 버퍼 재할당 및 CUDA Graph 재캡처
-    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_);
+    if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_, use_csr_);
 
     // 입력 패킹(전치): 샘플별 벡터 input[0..count-1]을 열 벡터로 세워
     //    [input_dim_, capacity_] 크기의 2D row-major 행렬로 배치한다.
@@ -3927,7 +4093,7 @@ public:
     if (instance_) cudaGraphExecDestroy(instance_);
     if (graph_) cudaGraphDestroy(graph_);
     phase_timer_.reset();
-    for (float *ptr : allocations_) cudaFree(ptr);
+    for (void *ptr : allocations_) cudaFree(ptr);
     if (params_) cudaFree(params_);
     if (host_input_) cudaFreeHost(host_input_);
     if (host_output_) cudaFreeHost(host_output_);
@@ -3944,14 +4110,41 @@ private:
   static void check(cudaError_t error) {
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
   }
-  float *allocate(size_t elements) {
-    require(elements <= std::numeric_limits<size_t>::max() / sizeof(float), "Allocation size overflow.");
-    float *ptr = nullptr;
-    check(cudaMalloc(reinterpret_cast<void**>(&ptr), elements * sizeof(float)));
+  template<class T = float>
+  T *allocate(size_t elements) {
+    require(elements <= std::numeric_limits<size_t>::max() / sizeof(T), "Allocation size overflow.");
+    T *ptr = nullptr;
+    check(cudaMalloc(reinterpret_cast<void**>(&ptr), elements * sizeof(T)));
     try { allocations_.push_back(ptr); }
     catch (...) { cudaFree(ptr); throw; }
-    allocated_bytes_ += elements * sizeof(float);
+    allocated_bytes_ += elements * sizeof(T);
     return ptr;
+  }
+
+  template<class T>
+  T *upload(const std::vector<T>& values) {
+    if (values.empty()) return nullptr;
+    T *device = allocate<T>(values.size());
+    check(cudaMemcpy(device, values.data(), values.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return device;
+  }
+
+  Batch2DCsr upload_csr(int rows, int cols, const std::vector<float>& weight, bool transpose) {
+    std::vector<int> offsets{0}, indices;
+    std::vector<float> values;
+    const int csr_rows = transpose ? cols : rows;
+    const int csr_cols = transpose ? rows : cols;
+    for (int row = 0; row < csr_rows; ++row) {
+      for (int col = 0; col < csr_cols; ++col) {
+        const size_t i = transpose ? static_cast<size_t>(col) * cols + row : static_cast<size_t>(row) * cols + col;
+        const float w = weight[i];
+        if (w == 0.0f) continue;
+        indices.push_back(col);
+        values.push_back(w);
+      }
+      offsets.push_back(static_cast<int>(indices.size()));
+    }
+    return {upload(offsets), upload(indices), upload(values)};
   }
   static int blocks(size_t elements) {
     return static_cast<int>(std::min<size_t>((elements + 255) / 256, 65535));
@@ -3999,10 +4192,14 @@ private:
     for (int l = 0; l < net_->num_layers; ++l) {
       const auto layer = layers_[l];
       float *destination = l == net_->num_layers - 1 ? output_ : inference_[l % 2];
-      batch2d_infer_matmul<<<matrix_grid(capacity_, layer.rows), dim3(32, 8), 0, stream_>>>(
-          layer, current, destination, capacity_, params_);
-      batch2d_activation<<<blocks(static_cast<size_t>(layer.rows) * capacity_), 256, 0, stream_>>>(
-          destination, static_cast<size_t>(layer.rows) * capacity_, capacity_, layer.activation, params_);
+      const auto grid = matrix_grid(capacity_, layer.rows);
+      if (use_csr_) {
+        batch2d_infer_csr<<<grid, dim3(32, 8), 0, stream_>>>(layer, current, destination, capacity_, params_);
+      } else {
+        batch2d_infer_matmul<<<grid, dim3(32, 8), 0, stream_>>>(layer, current, destination, capacity_, params_);
+        batch2d_activation<<<blocks(static_cast<size_t>(layer.rows) * capacity_), 256, 0, stream_>>>(
+            destination, static_cast<size_t>(layer.rows) * capacity_, capacity_, layer.activation, params_);
+      }
       current = destination;
     }
   }
@@ -4025,6 +4222,23 @@ private:
     }
   }
 
+  void record_forward_csr(Batch2DLayer layer, const float *lower, const float *upper,
+                          float *out_lower, float *out_upper, int columns_per_sample, bool add_bias) {
+    const int stride = capacity_ * columns_per_sample;
+    const bool vectorized = stride % 4 == 0;
+    const int tile_width = batch2d_csr_threads * (vectorized ? 4 : 1);
+    const int tiles = (stride - 1) / tile_width + 1;
+    const int grid_y = std::min(tiles, 65535);
+    const dim3 grid(layer.rows, grid_y, (tiles - 1) / grid_y + 1);
+    if (vectorized) {
+      batch2d_forward_csr<true><<<grid, batch2d_csr_threads, 0, stream_>>>(
+          layer, lower, upper, out_lower, out_upper, stride, columns_per_sample, add_bias, params_);
+    } else {
+      batch2d_forward_csr<false><<<grid, batch2d_csr_threads, 0, stream_>>>(
+          layer, lower, upper, out_lower, out_upper, stride, columns_per_sample, add_bias, params_);
+    }
+  }
+
   void record_forward() {
     for (int l = 0; l < net_->num_layers; ++l) {
       const auto layer = layers_[l];
@@ -4035,12 +4249,19 @@ private:
       const float *pre_lower_c = first ? layer.bias : forward_lower_c_[1];
       const float *pre_upper_c = first ? layer.bias : forward_upper_c_[1];
       if (!first) {
-        batch2d_forward_matmul<<<matrix_grid(columns, layer.rows), dim3(32, 8), 0, stream_>>>(
-            layer, forward_lower_[0], forward_upper_[0], forward_lower_[1], forward_upper_[1],
-            columns, input_dim_, params_);
-        batch2d_forward_constants<<<matrix_grid(capacity_, layer.rows), dim3(32, 8), 0, stream_>>>(
-            layer, forward_lower_c_[0], forward_upper_c_[0], forward_lower_c_[1], forward_upper_c_[1],
-            capacity_, params_);
+        if (use_csr_) {
+          record_forward_csr(layer, forward_lower_[0], forward_upper_[0], forward_lower_[1], forward_upper_[1],
+                             input_dim_, false);
+          record_forward_csr(layer, forward_lower_c_[0], forward_upper_c_[0], forward_lower_c_[1], forward_upper_c_[1],
+                             1, true);
+        } else {
+          batch2d_forward_matmul<<<matrix_grid(columns, layer.rows), dim3(32, 8), 0, stream_>>>(
+              layer, forward_lower_[0], forward_upper_[0], forward_lower_[1], forward_upper_[1],
+              columns, input_dim_, params_);
+          batch2d_forward_constants<<<matrix_grid(capacity_, layer.rows), dim3(32, 8), 0, stream_>>>(
+              layer, forward_lower_c_[0], forward_upper_c_[0], forward_lower_c_[1], forward_upper_c_[1],
+              capacity_, params_);
+        }
       }
       record_eval<false>(pre_lower, pre_lower_c, pre_upper, pre_upper_c,
                   pre_lower_, pre_upper_, layer.rows, first);
@@ -4061,10 +4282,23 @@ private:
                             const float *upper, const float *upper_p,
                             int rows, int layer_index, int destination, bool shared_weight) {
     const auto layer = layers_[layer_index];
-    batch2d_coeff<<<blocks(static_cast<size_t>(capacity_) * rows * layer.rows), 256, 0, stream_>>>(
-        lower, upper, coeff_lower_, coeff_upper_, layer, rows, capacity_, shared_weight, params_);
-    batch2d_backward_matmul<<<matrix_grid(layer.cols, static_cast<size_t>(capacity_) * rows), dim3(32, 8), 0, stream_>>>(
-        coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], layer, rows, params_);
+    const size_t matrix_rows = static_cast<size_t>(capacity_) * rows;
+    if (use_csr_) {
+      constexpr int tile = batch2d_backward_tile;
+      constexpr int cols = batch2d_backward_columns;
+      const auto grid_y = static_cast<unsigned>(std::min<size_t>((matrix_rows + tile - 1) / tile, 65535));
+      const dim3 block(tile, cols);
+      batch2d_coeff_transposed<<<dim3((layer.rows + tile - 1) / tile, grid_y), block, 0, stream_>>>(
+          lower, upper, coeff_lower_, coeff_upper_, layer, rows, capacity_, shared_weight, params_);
+      batch2d_backward_csr<<<dim3((layer.cols + cols - 1) / cols, grid_y), block, 0, stream_>>>(
+          coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination],
+          layer.transposed_csr, layer.cols, rows, params_);
+    } else {
+      batch2d_coeff<<<blocks(matrix_rows * layer.rows), 256, 0, stream_>>>(
+          lower, upper, coeff_lower_, coeff_upper_, layer, rows, capacity_, shared_weight, params_);
+      batch2d_backward_matmul<<<matrix_grid(layer.cols, matrix_rows), dim3(32, 8), 0, stream_>>>(
+          coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], layer, rows, params_);
+    }
     batch2d_terms<<<blocks(static_cast<size_t>(capacity_) * layer.rows), 256, 0, stream_>>>(
         layer, term_positive_, term_negative_, capacity_, params_);
     batch2d_backward_bias<<<blocks(static_cast<size_t>(capacity_) * rows), 256, 0, stream_>>>(
@@ -4119,6 +4353,7 @@ private:
   const FullyConnectedNetwork *net_ = nullptr;
   int capacity_ = 0, method_ = 0, input_dim_ = 0, output_dim_ = 0, max_dim_ = 0, max_rows_ = 0;
   bool tiled_eval_ = false;
+  bool use_csr_ = false;
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;
@@ -4126,7 +4361,7 @@ private:
   cudaGraphExec_t instance_ = nullptr;
   Batch2DParams *params_ = nullptr;
   std::array<Batch2DLayer, MAX_LAYERS> layers_{};
-  std::vector<float*> allocations_;
+  std::vector<void*> allocations_;
   float *host_input_ = nullptr, *host_output_ = nullptr;
   float *input_ = nullptr, *xl_ = nullptr, *xu_ = nullptr, *output_ = nullptr;
   float *inference_[2]{}, *pre_lower_ = nullptr, *pre_upper_ = nullptr;

@@ -442,7 +442,7 @@ int main(int argc, char **argv) {
   try {
     int method = 0, batch_size = 1024, sample_limit = 4096;
     bool verify = false, one_epsilon = false;
-    bool tiled_eval = false;
+    bool tiled_eval = false, use_csr = false;
     float epsilon = 1e-4f;
     std::string model_path = MODEL_PATH;
     std::string data_path = "test_data_all.bin";
@@ -453,6 +453,7 @@ int main(int argc, char **argv) {
                      "  [--samples N (0=all)] [--model PATH] [--data PATH]\n"
                      "  [--epsilon E (default: all 23 epsilons)] [--verify]\n"
                      "  [--eval-kernel baseline|tiled-ordered (default: baseline)]\n"
+                     "  [--weights dense|csr (default: dense)]\n"
                      "--verify compares every result and certification with the copied B=1 Graph.\n";
         return 0;
       }
@@ -471,14 +472,20 @@ int main(int argc, char **argv) {
         tiled_eval = value == "tiled-ordered";
         parsed = value.size();
       }
+      else if (option == "--weights") {
+        require(value == "dense" || value == "csr", "Invalid weight format: " + value);
+        use_csr = value == "csr";
+        parsed = value.size();
+      }
       else throw std::invalid_argument("Unknown option: " + option);
       require(parsed == value.size(), "Invalid option value: " + value);
     }
     require(method >= 0 && method <= 2 && batch_size > 0 && sample_limit >= 0,
             "Invalid method, batch size, or sample count.");
     require(std::isfinite(epsilon) && epsilon >= 0.0f, "Invalid epsilon.");
-    const char *variant = tiled_eval ? "batch_2d_fp32_eval_tiled_ordered" : "batch_2d_fp32";
-    CrownBatchCsv csv(variant, method, batch_size);
+    const std::string variant = std::string("batch_2d_fp32") + (use_csr ? "_csr" : "") +
+        (tiled_eval ? "_eval_tiled_ordered" : "");
+    CrownBatchCsv csv(variant.c_str(), method, batch_size);
     std::unique_ptr<FullyConnectedNetwork> net(load_custom_network(model_path.c_str()));
     require(net && net->num_layers > 0, "Model loading failed.");
     const int output_dim = network_output_dim(*net);
@@ -489,7 +496,7 @@ int main(int argc, char **argv) {
     require(samples > 0, "Dataset contains no inputs.");
     dataset.resize(samples);
     CrownBatch2DFP32 batch;
-    batch.init(*net, batch_size, method, true, tiled_eval);
+    batch.init(*net, batch_size, method, true, tiled_eval, use_csr);
     std::vector<Vector> y(batch_size), lower(batch_size), upper(batch_size);
     const std::vector<float> epsilons = one_epsilon ? std::vector<float>{epsilon} : std::vector<float>{
       1e-6f, 1e-5f, 1e-4f, 2e-4f, 3e-4f, 4e-4f, 5e-4f, 6e-4f, 7e-4f, 8e-4f, 9e-4f,
@@ -497,6 +504,7 @@ int main(int argc, char **argv) {
     batch.run(dataset.data(), std::min(batch_size, samples), epsilons.front(), y.data(), lower.data(), upper.data());
     if (verify) init_crown_cuda_graph(*net, method, 2);
     std::cout << "Experiment 1-1, large 2D FP32, method=" << method
+              << ", weights=" << (use_csr ? "csr" : "dense")
               << ", batch_capacity=" << batch.capacity() << ", graph_nodes=" << batch.graph_nodes()
               << ", allocated_device_MiB=" << batch.allocated_bytes() / 1048576.0 << '\n';
     std::vector<double> batch_times;
