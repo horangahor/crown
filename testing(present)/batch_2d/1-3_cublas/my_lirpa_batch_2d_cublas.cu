@@ -3844,11 +3844,12 @@ public:
 
   // The network must stay alive and immutable between init() and cleanup().
   // Calls are synchronous. A count above capacity grows buffers and recaptures.
-  void run(const Vector *input, int count, float eps, Vector *y, Vector *lower, Vector *upper) {
+  void run_infer(const Vector *input, int count, Vector *y) {
     require(net_ != nullptr && graphs_.ready(), "Batch Graph has not been initialized.");
-    require(count >= 0 && std::isfinite(eps) && eps >= 0.0f, "Invalid count or epsilon.");
+    inference_count_ = 0;
+    require(count >= 0, "Invalid batch input count.");
     if (count == 0) return;
-    require(input && y && lower && upper, "Null batch input/output.");
+    require(input && y, "Null batch input or inference output.");
     for (int s = 0; s < count; ++s)
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
     if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_);
@@ -3856,8 +3857,7 @@ public:
     for (int j = 0; j < input_dim_; ++j)
       for (int s = 0; s < count; ++s)
         host_input_[static_cast<size_t>(j) * capacity_ + s] = input[s].v[j];
-    const Batch2DParams params{count, eps};
-    check(cudaMemcpyAsync(params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_));
+    check(cudaMemcpyAsync(&params_->count, &count, sizeof(count), cudaMemcpyHostToDevice, stream_));
     check(cudaMemcpyAsync(input_, host_input_, static_cast<size_t>(capacity_) * input_dim_ * sizeof(float),
                           cudaMemcpyHostToDevice, stream_));
     const size_t output_elements = static_cast<size_t>(capacity_) * output_dim_;
@@ -3870,11 +3870,29 @@ public:
       for (int j = 0; j < output_dim_; ++j)
         y[s].v[j] = host_output_[static_cast<size_t>(j) * capacity_ + s];
     }
+    inference_count_ = count;
+  }
 
+  // Reuse the last batch uploaded by run_infer.
+  void run_bound(float eps, Vector *lower, Vector *upper) {
+    require(inference_count_ > 0, "Run inference before bounds.");
+    require(std::isfinite(eps) && eps >= 0.0f, "Invalid epsilon.");
+    require(lower && upper, "Null batch bound output.");
+    const int count = inference_count_;
+    const auto& execution = graphs_for_count(count);
+
+    // The same input can be evaluated at a new epsilon without uploading it again.
+    if (eps != uploaded_eps_) {
+      uploaded_eps_ = -1.0f;
+      check(cudaMemcpyAsync(&params_->eps, &eps, sizeof(eps), cudaMemcpyHostToDevice, stream_));
+    }
+    const size_t output_elements = static_cast<size_t>(capacity_) * output_dim_;
+    const size_t output_bytes = output_elements * sizeof(float);
     execution.launch(CrownBatchPhase::bounds, stream_);
     check(cudaMemcpyAsync(host_output_ + output_elements, output_ + output_elements,
                           2 * output_bytes, cudaMemcpyDeviceToHost, stream_));
     check(cudaStreamSynchronize(stream_));
+    uploaded_eps_ = eps;
     for (int s = 0; s < count; ++s) {
       lower[s].n = upper[s].n = output_dim_;
       for (int j = 0; j < output_dim_; ++j) {
@@ -3884,6 +3902,13 @@ public:
       }
     }
   }
+  void run(const Vector *input, int count, float eps, Vector *y, Vector *lower, Vector *upper) {
+    require(std::isfinite(eps) && eps >= 0.0f, "Invalid epsilon.");
+    require(count <= 0 || (lower && upper), "Null batch bound output.");
+    run_infer(input, count, y);
+    if (count > 0) run_bound(eps, lower, upper);
+  }
+
 
   int capacity() const { return capacity_; }
   CrownBatchGpuTimes gpu_times() const { return phase_timer_.elapsed(); }
@@ -3897,6 +3922,8 @@ public:
     graphs_.reset();
     tail_graphs_.reset();
     phase_timer_.reset();
+    inference_count_ = 0;
+    uploaded_eps_ = -1.0f;
     if (blas_) cublasDestroy(blas_);
     blas_ = nullptr;
     for (float *ptr : allocations_) cudaFree(ptr);
@@ -4137,6 +4164,8 @@ private:
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;
+  int inference_count_ = 0;
+  float uploaded_eps_ = -1.0f;
   CrownBatchGraphs graphs_;
   CrownBatchGraphs tail_graphs_;
   int tail_count_ = 0;

@@ -494,7 +494,8 @@ int main(int argc, char **argv) {
     const std::vector<float> epsilons = one_epsilon ? std::vector<float>{epsilon} : std::vector<float>{
       1e-6f, 1e-5f, 1e-4f, 2e-4f, 3e-4f, 4e-4f, 5e-4f, 6e-4f, 7e-4f, 8e-4f, 9e-4f,
       1e-3f, 2e-3f, 3e-3f, 4e-3f, 5e-3f, 6e-3f, 7e-3f, 8e-3f, 9e-3f, 1e-2f, 1e-1f, 1.0f};
-    batch.run(dataset.data(), std::min(batch_size, samples), epsilons.front(), y.data(), lower.data(), upper.data());
+    batch.run_infer(dataset.data(), std::min(batch_size, samples), y.data());
+    batch.run_bound(epsilons.front(), lower.data(), upper.data());
     if (verify) init_crown_cuda_graph(*net, method, 2);
     std::cout << "Experiment 1-2, large 2D Tensor Core TF32/FP32, method=" << method
               << ", batch_capacity=" << batch.capacity() << ", graph_nodes=" << batch.graph_nodes()
@@ -517,7 +518,8 @@ int main(int argc, char **argv) {
       for (int offset = 0; offset < samples;) {
         const int count = std::min(batch_size, samples - offset);
         const auto started = std::chrono::steady_clock::now();
-        batch.run(dataset.data() + offset, count, eps, y.data(), lower.data(), upper.data());
+        batch.run_infer(dataset.data() + offset, count, y.data());
+        batch.run_bound(eps, lower.data(), upper.data());
         const auto certification_started = std::chrono::steady_clock::now();
         for (int s = 0; s < count; ++s) {
           certification[s] = certify_topk(y[s], lower[s], upper[s], 8);

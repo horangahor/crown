@@ -3946,12 +3946,13 @@ public:
     }
   }
 
-  void run(const Vector *input, int count, float eps, Vector *y, Vector *lower, Vector *upper) {
+  void run_infer(const Vector *input, int count, Vector *y) {
     //  초기화 여부 및 인자 유효성 검증
     require(net_ != nullptr && graphs_.ready(), "Batch Graph has not been initialized.");
-    require(count >= 0 && std::isfinite(eps) && eps >= 0.0f, "Invalid count or epsilon.");
+    inference_count_ = 0;
+    require(count >= 0, "Invalid batch input count.");
     if (count == 0) return;
-    require(input && y && lower && upper, "Null batch input/output.");
+    require(input && y, "Null batch input or inference output.");
     for (int s = 0; s < count; ++s)
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
 
@@ -3968,13 +3969,10 @@ public:
     // memcpy (dst, src, bytes)
       std::memcpy(host_input_ + static_cast<size_t>(sample) * input_dim_, input[sample].v, input_row_bytes);
 
-    //  실행 파라미터(count, eps)와 실제 사용분(count개 샘플)만 GPU로 비동기 복사 (H2D)
-    const Batch3DParams params{count, eps};
-    check(cudaMemcpyAsync(params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_));
+    //  배치 크기(count)와 실제 사용분(count개 샘플)만 GPU로 비동기 복사 (H2D)
+    check(cudaMemcpyAsync(&params_->count, &count, sizeof(count), cudaMemcpyHostToDevice, stream_));
     check(cudaMemcpyAsync(input_, host_input_, count * input_row_bytes, cudaMemcpyHostToDevice, stream_));
 
-    const size_t output_elements = static_cast<size_t>(capacity_) * output_dim_;
-    const size_t output_pitch = output_elements * sizeof(float);
     const size_t output_row_bytes = static_cast<size_t>(output_dim_) * sizeof(float);
     execution.launch(CrownBatchPhase::inference, stream_);
     check(cudaMemcpyAsync(host_output_, output_, count * output_row_bytes, cudaMemcpyDeviceToHost, stream_));
@@ -3983,11 +3981,30 @@ public:
       y[sample].n = output_dim_;
       std::memcpy(y[sample].v, host_output_ + static_cast<size_t>(sample) * output_dim_, output_row_bytes);
     }
+    inference_count_ = count;
+  }
 
+  // Reuse the last batch uploaded by run_infer.
+  void run_bound(float eps, Vector *lower, Vector *upper) {
+    require(inference_count_ > 0, "Run inference before bounds.");
+    require(std::isfinite(eps) && eps >= 0.0f, "Invalid epsilon.");
+    require(lower && upper, "Null batch bound output.");
+    const int count = inference_count_;
+    const auto& execution = graphs_for_count(count);
+
+    // The same input can be evaluated at a new epsilon without uploading it again.
+    if (eps != uploaded_eps_) {
+      uploaded_eps_ = -1.0f;
+      check(cudaMemcpyAsync(&params_->eps, &eps, sizeof(eps), cudaMemcpyHostToDevice, stream_));
+    }
+    const size_t output_elements = static_cast<size_t>(capacity_) * output_dim_;
+    const size_t output_pitch = output_elements * sizeof(float);
+    const size_t output_row_bytes = static_cast<size_t>(output_dim_) * sizeof(float);
     execution.launch(CrownBatchPhase::bounds, stream_);
     check(cudaMemcpy2DAsync(host_output_ + output_elements, output_pitch, output_ + output_elements,
                             output_pitch, count * output_row_bytes, 2, cudaMemcpyDeviceToHost, stream_));
     check(cudaStreamSynchronize(stream_));
+    uploaded_eps_ = eps;
     for (int sample = 0; sample < count; ++sample) {
       lower[sample].n = upper[sample].n = output_dim_;
       const size_t offset = static_cast<size_t>(sample) * output_dim_;
@@ -3995,6 +4012,13 @@ public:
       std::memcpy(upper[sample].v, host_output_ + 2 * output_elements + offset, output_row_bytes);
     }
   }
+  void run(const Vector *input, int count, float eps, Vector *y, Vector *lower, Vector *upper) {
+    require(std::isfinite(eps) && eps >= 0.0f, "Invalid epsilon.");
+    require(count <= 0 || (lower && upper), "Null batch bound output.");
+    run_infer(input, count, y);
+    if (count > 0) run_bound(eps, lower, upper);
+  }
+
 
   int capacity() const { return capacity_; }
   CrownBatchGpuTimes gpu_times() const { return phase_timer_.elapsed(); }
@@ -4008,6 +4032,8 @@ public:
     graphs_.reset();
     tail_graphs_.reset();
     phase_timer_.reset();
+    inference_count_ = 0;
+    uploaded_eps_ = -1.0f;
     for (void *ptr : allocations_) cudaFree(ptr);
     if (params_) cudaFree(params_);
     if (host_input_) cudaFreeHost(host_input_);
@@ -4278,6 +4304,8 @@ private:
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;
+  int inference_count_ = 0;
+  float uploaded_eps_ = -1.0f;
   CrownBatchGraphs graphs_;
   CrownBatchGraphs tail_graphs_;
   int tail_count_ = 0;
