@@ -1,3 +1,5 @@
+#include "../../crown_batch_graphs.cuh"
+
 // 실험 2-1 | 샘플마다 행렬을 따로 두고 FP32 CUDA 커널로 배치 행렬곱을 수행한다.
 
 
@@ -3471,63 +3473,6 @@ private:
 #include <cuda_runtime.h>
 #include <stdexcept>
 
-struct CrownBatchGpuTimes {
-  double inference_us = 0;
-  double crown_us = 0;
-};
-
-class CrownBatchPhaseTimer {
-public:
-  CrownBatchPhaseTimer() = default;
-  CrownBatchPhaseTimer(const CrownBatchPhaseTimer&) = delete;
-  CrownBatchPhaseTimer& operator=(const CrownBatchPhaseTimer&) = delete;
-  ~CrownBatchPhaseTimer() { reset(); }
-
-  void init(bool enabled) {
-    if (enabled) {
-      for (auto& event : events_) check(cudaEventCreate(&event));
-    }
-  }
-
-  bool enabled() const { return events_[0] != nullptr; }
-
-  template<class Inference, class Bounds>
-  void capture(cudaStream_t stream, const Inference& inference, const Bounds& bounds) const {
-    mark(events_[0], stream);
-    inference();
-    mark(events_[1], stream);
-    bounds();
-    mark(events_[2], stream);
-  }
-
-  // The batch runner waits for its stream before the benchmark reads these events.
-  CrownBatchGpuTimes elapsed() const {
-    if (!enabled()) return {};
-    float inference_ms = 0, crown_ms = 0;
-    check(cudaEventElapsedTime(&inference_ms, events_[0], events_[1]));
-    check(cudaEventElapsedTime(&crown_ms, events_[1], events_[2]));
-    return {inference_ms * 1000.0, crown_ms * 1000.0};
-  }
-
-  void reset() noexcept {
-    for (auto& event : events_) {
-      if (event) cudaEventDestroy(event);
-      event = nullptr;
-    }
-  }
-
-private:
-  static void check(cudaError_t status) {
-    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-  }
-
-  static void mark(cudaEvent_t event, cudaStream_t stream) {
-    if (event) check(cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal));
-  }
-
-  cudaEvent_t events_[3]{};
-};
-
 
 namespace {
 
@@ -3768,17 +3713,19 @@ __global__ void batch3d_infer_fp32(Batch3DLayer layer, const float *input, float
   }
 }
 
+// 선형식(의 계수) 구하기
 template<bool UseCsr>
 __global__ void batch3d_forward_fp32(Batch3DLayer layer, const float *lower, const float *upper,
                                      float *out_lower, float *out_upper,
                                      int columns, int count, bool add_bias) {
-  const int column = blockIdx.x * blockDim.x + threadIdx.x;
-  const int row = blockIdx.y * blockDim.y + threadIdx.y;
+  const int column = blockIdx.x * blockDim.x + threadIdx.x; // 2d 행렬의 x축 
+  const int row = blockIdx.y * blockDim.y + threadIdx.y;    // y 축 좌표
   if (row >= layer.rows || column >= columns) return;
+  // 그리드 크기는 최대 65535이므로 배치 사이즈를 65535 초과로 지정한 경우 loop를 통해 655336 ~ 번째 샘플들에 대한 계산도 수행해 줄 수 있어야 함
   for (size_t sample = blockIdx.z; sample < count; sample += gridDim.z) {
     float lo = add_bias ? layer.bias[row] : 0.0f, hi = lo;
     const int begin = UseCsr ? layer.csr.row_offsets[row] : 0;
-    const int end = UseCsr ? layer.csr.row_offsets[row + 1] : layer.cols;
+    const int end = UseCsr ? layer.csr.row_offsets[row + 1] : layer.cols; // csr이 off(false)이면 그냥 lyaer.cols를 사용
     for (int entry = begin; entry < end; ++entry) {
       const int k = UseCsr ? layer.csr.column_indices[entry] : entry;
       const size_t ai = (sample * layer.cols + k) * columns + column;
@@ -3826,6 +3773,81 @@ __global__ void batch3d_backward_fp32(Batch3DLayer layer, const float *lower, co
   }
 }
 
+
+constexpr int batch3d_backward_tile = 32;
+constexpr int batch3d_backward_columns = 8;
+
+__global__ void batch3d_shared_coeff_transposed(const float *lower, const float *upper,
+                                               float *out_lower, float *out_upper, Batch3DLayer layer,
+                                               int rows, int count) {
+  constexpr int tile = batch3d_backward_tile;
+  __shared__ float lo[tile][tile + 1], hi[tile][tile + 1];
+  const int first_feature = blockIdx.x * tile;
+  const int first_row = blockIdx.y * tile;
+  const int input_feature = first_feature + threadIdx.x;
+  for (size_t sample = blockIdx.z; sample < count; sample += gridDim.z) {
+    const size_t sample_base = sample * rows * layer.rows;
+    for (int local = threadIdx.y; local < tile; local += blockDim.y) {
+      const int row = first_row + local;
+      if (row >= rows || input_feature >= layer.rows) continue;
+      const size_t i = static_cast<size_t>(row) * layer.rows + input_feature;
+      const size_t alpha = sample * layer.rows + input_feature;
+      const float lv = lower[i], uv = upper[i];
+      lo[local][threadIdx.x] = lv > 0.0f ? lv * layer.alpha_lower[alpha] : lv * layer.alpha_upper[alpha];
+      hi[local][threadIdx.x] = uv > 0.0f ? uv * layer.alpha_upper[alpha] : uv * layer.alpha_lower[alpha];
+    }
+    __syncthreads();
+    const int row = first_row + threadIdx.x;
+    for (int local = threadIdx.y; local < tile; local += blockDim.y) {
+      const int feature = first_feature + local;
+      if (row >= rows || feature >= layer.rows) continue;
+      // Within a sample, a feature's coefficients occupy consecutive addresses.
+      const size_t i = sample_base + static_cast<size_t>(feature) * rows + row;
+      out_lower[i] = lo[threadIdx.x][local];
+      out_upper[i] = hi[threadIdx.x][local];
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void batch3d_backward_csr_tiled(Batch3DLayer layer, const float *lower, const float *upper,
+                                          float *out_lower, float *out_upper, int rows, int count) {
+  constexpr int tile = batch3d_backward_tile;
+  constexpr int columns = batch3d_backward_columns;
+  __shared__ float lo[columns][tile + 1], hi[columns][tile + 1];
+  const int first_column = blockIdx.x * columns;
+  const int column = first_column + threadIdx.y;
+  const int first_row = blockIdx.y * tile;
+  const int row = first_row + threadIdx.x;
+  const auto csr = layer.transposed_csr;
+  for (size_t sample = blockIdx.z; sample < count; sample += gridDim.z) {
+    if (row < rows && column < layer.cols) {
+      float lower_sum = 0.0f, upper_sum = 0.0f;
+      const size_t sample_base = sample * rows * layer.rows + row;
+      // All lanes in a warp use the same CSR row and load adjacent coefficients.
+      for (int entry = csr.row_offsets[column]; entry < csr.row_offsets[column + 1]; ++entry) {
+        const size_t i = sample_base + static_cast<size_t>(csr.column_indices[entry]) * rows;
+        const float lv = lower[i], uv = upper[i], w = csr.values[entry];
+        if (lv != 0.0f) lower_sum = fmaf(lv, w, lower_sum);
+        if (uv != 0.0f) upper_sum = fmaf(uv, w, upper_sum);
+      }
+      lo[threadIdx.y][threadIdx.x] = lower_sum;
+      hi[threadIdx.y][threadIdx.x] = upper_sum;
+    }
+    __syncthreads();
+    const int local_column = threadIdx.x % columns;
+    const int local_row = threadIdx.y * (tile / columns) + threadIdx.x / columns;
+    const int output_row = first_row + local_row;
+    const int output_column = first_column + local_column;
+    if (output_row < rows && output_column < layer.cols) {
+      // Later bound steps read each sample and row in their original order.
+      const size_t i = (sample * rows + output_row) * layer.cols + output_column;
+      out_lower[i] = lo[local_column][local_row];
+      out_upper[i] = hi[local_column][local_row];
+    }
+    __syncthreads();
+  }
+}
 
 class CrownBatch3D {
 public:
@@ -3917,7 +3939,7 @@ public:
       if (method_ != 0) allocate_backward();
       check(cudaHostAlloc(reinterpret_cast<void**>(&host_input_), inputs * sizeof(float), cudaHostAllocDefault));
       check(cudaHostAlloc(reinterpret_cast<void**>(&host_output_), 3 * outputs * sizeof(float), cudaHostAllocDefault));
-      capture_graph(capacity_, graph_, instance_);
+      capture_graphs(capacity_, graphs_);
     } catch (...) {
       cleanup();
       throw;
@@ -3926,7 +3948,7 @@ public:
 
   void run(const Vector *input, int count, float eps, Vector *y, Vector *lower, Vector *upper) {
     //  초기화 여부 및 인자 유효성 검증
-    require(net_ != nullptr && instance_ != nullptr, "Batch Graph has not been initialized.");
+    require(net_ != nullptr && graphs_.ready(), "Batch Graph has not been initialized.");
     require(count >= 0 && std::isfinite(eps) && eps >= 0.0f, "Invalid count or epsilon.");
     if (count == 0) return;
     require(input && y && lower && upper, "Null batch input/output.");
@@ -3936,8 +3958,8 @@ public:
     // 요청 샘플 수(count)가 현재 버퍼 용량(capacity_)보다 크면 버퍼 재할당 및 Graph 재캡처
     if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_, use_csr_);
 
-    // count == capacity_이면 기본 Graph(instance_), 그보다 작은 마지막 배치면 tail 전용 Graph 선택/캡처
-    const cudaGraphExec_t execution = graph_for_count(count);
+    // 마지막 배치의 크기가 작으면 그 크기에 맞춘 추론·바운드 그래프를 사용한다.
+    const auto& execution = graphs_for_count(count);
 
     //  입력 패킹: 전치 없이 샘플별로 연속 배치 [count, input_dim_]
     //    (각 샘플의 벡터가 통째로 붙어 있어 memcpy로 바로 복사 가능)
@@ -3951,24 +3973,24 @@ public:
     check(cudaMemcpyAsync(params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_));
     check(cudaMemcpyAsync(input_, host_input_, count * input_row_bytes, cudaMemcpyHostToDevice, stream_));
 
-    //  CUDA Graph 실행 (추론 + CROWN 바운드 계산; 각 샘플은 그리드 Z축으로 병렬 처리)
-    check(cudaGraphLaunch(execution, stream_));
-
-    //    출력 버퍼 비동기 복사 (D2H) 후 완료 대기
-    //    output_ 메모리 배치: [y (capacity_*out) | lower (capacity_*out) | upper (capacity_*out)]
-    //    cudaMemcpy2DAsync로 각 영역(총 3줄, pitch = capacity_*out)에서 앞쪽 count개 샘플만 복사한다.
     const size_t output_elements = static_cast<size_t>(capacity_) * output_dim_;
     const size_t output_pitch = output_elements * sizeof(float);
     const size_t output_row_bytes = static_cast<size_t>(output_dim_) * sizeof(float);
-    check(cudaMemcpy2DAsync(host_output_, output_pitch, output_, output_pitch, count * output_row_bytes,
-                            3, cudaMemcpyDeviceToHost, stream_));
+    execution.launch(CrownBatchPhase::inference, stream_);
+    check(cudaMemcpyAsync(host_output_, output_, count * output_row_bytes, cudaMemcpyDeviceToHost, stream_));
     check(cudaStreamSynchronize(stream_));
-
-    // 출력 언패킹: 각 샘플의 y, lower, upper 벡터가 연속 저장되어 있어 memcpy로 바로 복원
     for (int sample = 0; sample < count; ++sample) {
-      y[sample].n = lower[sample].n = upper[sample].n = output_dim_;
+      y[sample].n = output_dim_;
+      std::memcpy(y[sample].v, host_output_ + static_cast<size_t>(sample) * output_dim_, output_row_bytes);
+    }
+
+    execution.launch(CrownBatchPhase::bounds, stream_);
+    check(cudaMemcpy2DAsync(host_output_ + output_elements, output_pitch, output_ + output_elements,
+                            output_pitch, count * output_row_bytes, 2, cudaMemcpyDeviceToHost, stream_));
+    check(cudaStreamSynchronize(stream_));
+    for (int sample = 0; sample < count; ++sample) {
+      lower[sample].n = upper[sample].n = output_dim_;
       const size_t offset = static_cast<size_t>(sample) * output_dim_;
-      std::memcpy(y[sample].v, host_output_ + offset, output_row_bytes);
       std::memcpy(lower[sample].v, host_output_ + output_elements + offset, output_row_bytes);
       std::memcpy(upper[sample].v, host_output_ + 2 * output_elements + offset, output_row_bytes);
     }
@@ -3979,17 +4001,12 @@ public:
   size_t allocated_bytes() const {
     return allocated_bytes_;
   }
-  size_t graph_nodes() const {
-    size_t nodes = 0;
-    check(cudaGraphGetNodes(graph_, nullptr, &nodes));
-    return nodes;
-  }
+  size_t graph_nodes() const { return graphs_.nodes(); }
 
   void cleanup() noexcept {
     if (stream_) cudaStreamSynchronize(stream_);
-    if (instance_) cudaGraphExecDestroy(instance_);
-    if (tail_instance_) cudaGraphExecDestroy(tail_instance_);
-    if (graph_) cudaGraphDestroy(graph_);
+    graphs_.reset();
+    tail_graphs_.reset();
     phase_timer_.reset();
     for (void *ptr : allocations_) cudaFree(ptr);
     if (params_) cudaFree(params_);
@@ -3998,8 +4015,8 @@ public:
     if (stream_) cudaStreamDestroy(stream_);
     allocations_.clear();
     layers_ = {};
-    net_ = nullptr; stream_ = nullptr; graph_ = nullptr; instance_ = nullptr;
-    tail_instance_ = nullptr; tail_count_ = 0;
+    net_ = nullptr; stream_ = nullptr;
+    tail_count_ = 0;
     params_ = nullptr; host_input_ = host_output_ = nullptr;
     capacity_ = input_dim_ = output_dim_ = max_dim_ = max_rows_ = 0;
     allocated_bytes_ = 0;
@@ -4010,40 +4027,18 @@ private:
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
   }
 
-  void capture_graph(int count, cudaGraph_t& graph, cudaGraphExec_t& execution) {
-    check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
-    try {
-      phase_timer_.capture(stream_, [&] { record_inference(count); }, [&] { record_bounds(count); });
-      check(cudaGetLastError());
-    } catch (...) {
-      cudaGraph_t abandoned = nullptr;
-      cudaStreamEndCapture(stream_, &abandoned);
-      if (abandoned) cudaGraphDestroy(abandoned);
-      throw;
-    }
-    const cudaError_t capture_status = cudaStreamEndCapture(stream_, &graph);
-    check(capture_status);
-    check(cudaGraphInstantiate(&execution, graph, nullptr, nullptr, 0));
+  void capture_graphs(int count, CrownBatchGraphs& graphs) {
+    graphs.capture(stream_, phase_timer_, [&] { record_inference(count); }, [&] { record_bounds(count); });
   }
 
-  cudaGraphExec_t graph_for_count(int count) {
-    if (count == capacity_) return instance_;
+  const CrownBatchGraphs& graphs_for_count(int count) {
+    if (count == capacity_) return graphs_;
     if (count != tail_count_) {
-      cudaGraph_t graph = nullptr;
-      cudaGraphExec_t execution = nullptr;
-      try {
-        capture_graph(count, graph, execution);
-      } catch (...) {
-        if (execution) cudaGraphExecDestroy(execution);
-        if (graph) cudaGraphDestroy(graph);
-        throw;
-      }
-      cudaGraphDestroy(graph);
-      if (tail_instance_) cudaGraphExecDestroy(tail_instance_);
-      tail_instance_ = execution;
+      tail_count_ = 0;
+      capture_graphs(count, tail_graphs_);
       tail_count_ = count;
     }
-    return tail_instance_;
+    return tail_graphs_;
   }
 
   static unsigned sample_grid(int count) {
@@ -4202,15 +4197,30 @@ private:
                             int rows, int layer_index, int destination, bool shared_weight, int count) {
     const auto& layer = layers_[layer_index];
     const size_t vectors = static_cast<size_t>(count) * rows;
-    batch3d_coeff<<<blocks(vectors * layer.rows), 256, 0, stream_>>>(
-        lower, upper, coeff_lower_, coeff_upper_, layer, rows, count, shared_weight);
-    const dim3 grid((layer.cols + 31) / 32, (rows + 7) / 8, sample_grid(count));
-    if (use_csr_)
-      batch3d_backward_fp32<true><<<grid, dim3(32, 8), 0, stream_>>>(
+    // Tile the first backward step of a relaxation with at least one warp of coefficient rows.
+    if (use_csr_ && method_ == 2 && shared_weight && rows >= batch3d_backward_tile) {
+      constexpr int tile = batch3d_backward_tile;
+      constexpr int columns = batch3d_backward_columns;
+      const dim3 block(tile, columns);
+      const int row_tiles = (rows + tile - 1) / tile;
+      const unsigned samples = sample_grid(count);
+      const dim3 coeff_grid((layer.rows + tile - 1) / tile, row_tiles, samples);
+      batch3d_shared_coeff_transposed<<<coeff_grid, block, 0, stream_>>>(
+          lower, upper, coeff_lower_, coeff_upper_, layer, rows, count);
+      const dim3 csr_grid((layer.cols + columns - 1) / columns, row_tiles, samples);
+      batch3d_backward_csr_tiled<<<csr_grid, block, 0, stream_>>>(
           layer, coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], rows, count);
-    else
-      batch3d_backward_fp32<false><<<grid, dim3(32, 8), 0, stream_>>>(
-          layer, coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], rows, count);
+    } else {
+      batch3d_coeff<<<blocks(vectors * layer.rows), 256, 0, stream_>>>(
+          lower, upper, coeff_lower_, coeff_upper_, layer, rows, count, shared_weight);
+      const dim3 grid((layer.cols + 31) / 32, (rows + 7) / 8, sample_grid(count));
+      if (use_csr_)
+        batch3d_backward_fp32<true><<<grid, dim3(32, 8), 0, stream_>>>(
+            layer, coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], rows, count);
+      else
+        batch3d_backward_fp32<false><<<grid, dim3(32, 8), 0, stream_>>>(
+            layer, coeff_lower_, coeff_upper_, backward_lower_[destination], backward_upper_[destination], rows, count);
+    }
     batch3d_terms<<<blocks(static_cast<size_t>(count) * layer.rows), 256, 0, stream_>>>(
         layer, term_positive_, term_negative_, count);
     batch3d_backward_bias<<<blocks(vectors), 256, 0, stream_>>>(
@@ -4268,9 +4278,8 @@ private:
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;
-  cudaGraph_t graph_ = nullptr;
-  cudaGraphExec_t instance_ = nullptr;
-  cudaGraphExec_t tail_instance_ = nullptr;
+  CrownBatchGraphs graphs_;
+  CrownBatchGraphs tail_graphs_;
   int tail_count_ = 0;
   Batch3DParams *params_ = nullptr;
   std::array<Batch3DLayer, MAX_LAYERS> layers_{};

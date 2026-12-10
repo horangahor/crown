@@ -1,3 +1,5 @@
+#include "../../crown_batch_graphs.cuh"
+
 // 실험 1-4 | 배치 데이터를 큰 2D 행렬로 평탄화하고 CSR 가중치와 cuSPARSE FP32 SpMM으로 곱한다.
 // 메모리 풀 크기:
 //   - Matrix 슬롯 3개 (mat_add, matmul, rowwise_scale 등에서 최대 3개 동시 사용)
@@ -3565,7 +3567,7 @@ class CrownSparseSpMM {
   cusparseHandle_t handle_ = nullptr;
   cudaStream_t stream_ = nullptr;
   std::vector<std::array<std::unique_ptr<Csr>, 4>> weights_;
-  Plan full_plan_, tail_plan_;
+  Plan plans_[2][2];
   Plan *current_plan_ = nullptr;
   bool collecting_ = false;
   size_t operation_index_ = 0;
@@ -3628,7 +3630,8 @@ public:
   }
 
   template<class Record>
-  void capture(bool full, cudaGraph_t& graph, cudaGraphExec_t& execution, const Record& record) {
+  void capture(bool full, CrownBatchPhase phase, cudaGraph_t& graph,
+               cudaGraphExec_t& execution, const Record& record) {
     Plan next;
     current_plan_ = &next;
     collecting_ = true;
@@ -3651,7 +3654,8 @@ public:
       throw;
     }
     current_plan_ = nullptr;
-    (full ? full_plan_ : tail_plan_) = std::move(next);
+    // Each phase keeps its descriptors and workspace alive until its graph is destroyed.
+    plans_[full ? 0 : 1][static_cast<int>(phase)] = std::move(next);
   }
 
   void multiply(int layer, SparseWeight kind, int columns,
@@ -3685,14 +3689,15 @@ public:
 
   size_t allocated_bytes() const {
     size_t bytes = weight_bytes_;
-    for (const auto& op : full_plan_) bytes += op->workspace_bytes;
-    for (const auto& op : tail_plan_) bytes += op->workspace_bytes;
+    for (const auto& batch_plans : plans_)
+      for (const auto& plan : batch_plans)
+        for (const auto& op : plan) bytes += op->workspace_bytes;
     return bytes;
   }
 
   void clear() noexcept {
-    full_plan_.clear();
-    tail_plan_.clear();
+    for (auto& batch_plans : plans_)
+      for (auto& plan : batch_plans) plan.clear();
     weights_.clear();
     if (handle_) cusparseDestroy(handle_);
     handle_ = nullptr;
@@ -3709,63 +3714,6 @@ public:
 // CUDA 이벤트를 이용한 GPU 추론·CROWN 구간 계측
 #include <cuda_runtime.h>
 #include <stdexcept>
-
-struct CrownBatchGpuTimes {
-  double inference_us = 0;
-  double crown_us = 0;
-};
-
-class CrownBatchPhaseTimer {
-public:
-  CrownBatchPhaseTimer() = default;
-  CrownBatchPhaseTimer(const CrownBatchPhaseTimer&) = delete;
-  CrownBatchPhaseTimer& operator=(const CrownBatchPhaseTimer&) = delete;
-  ~CrownBatchPhaseTimer() { reset(); }
-
-  void init(bool enabled) {
-    if (enabled) {
-      for (auto& event : events_) check(cudaEventCreate(&event));
-    }
-  }
-
-  bool enabled() const { return events_[0] != nullptr; }
-
-  template<class Inference, class Bounds>
-  void capture(cudaStream_t stream, const Inference& inference, const Bounds& bounds) const {
-    mark(events_[0], stream);
-    inference();
-    mark(events_[1], stream);
-    bounds();
-    mark(events_[2], stream);
-  }
-
-  // The batch runner waits for its stream before the benchmark reads these events.
-  CrownBatchGpuTimes elapsed() const {
-    if (!enabled()) return {};
-    float inference_ms = 0, crown_ms = 0;
-    check(cudaEventElapsedTime(&inference_ms, events_[0], events_[1]));
-    check(cudaEventElapsedTime(&crown_ms, events_[1], events_[2]));
-    return {inference_ms * 1000.0, crown_ms * 1000.0};
-  }
-
-  void reset() noexcept {
-    for (auto& event : events_) {
-      if (event) cudaEventDestroy(event);
-      event = nullptr;
-    }
-  }
-
-private:
-  static void check(cudaError_t status) {
-    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-  }
-
-  static void mark(cudaEvent_t event, cudaStream_t stream) {
-    if (event) check(cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal));
-  }
-
-  cudaEvent_t events_[3]{};
-};
 
 
 namespace {
@@ -4123,7 +4071,7 @@ public:
       check(cudaHostAlloc(reinterpret_cast<void**>(&host_input_), inputs * sizeof(float), cudaHostAllocDefault));
       check(cudaHostAlloc(reinterpret_cast<void**>(&host_output_), 3 * outputs * sizeof(float), cudaHostAllocDefault));
       std::fill(host_input_, host_input_ + inputs, 0.0f);
-      capture_graph(capacity_, graph_, instance_);
+      capture_graphs(capacity_, graphs_);
     } catch (...) {
       cleanup();
       throw;
@@ -4133,14 +4081,14 @@ public:
   // The network must stay alive and immutable between init() and cleanup().
   // Calls are synchronous. A count above capacity grows buffers and recaptures.
   void run(const Vector *input, int count, float eps, Vector *y, Vector *lower, Vector *upper) {
-    require(net_ != nullptr && instance_ != nullptr, "Batch Graph has not been initialized.");
+    require(net_ != nullptr && graphs_.ready(), "Batch Graph has not been initialized.");
     require(count >= 0 && std::isfinite(eps) && eps >= 0.0f, "Invalid count or epsilon.");
     if (count == 0) return;
     require(input && y && lower && upper, "Null batch input/output.");
     for (int s = 0; s < count; ++s)
       require(input[s].n == input_dim_, "Batch input dimension mismatch.");
     if (count > capacity_) init(*net_, count, method_, phase_timer_.enabled(), tiled_eval_);
-    const cudaGraphExec_t execution = graph_for_count(count);
+    const auto& execution = graphs_for_count(count);
     for (int j = 0; j < input_dim_; ++j)
       for (int s = 0; s < count; ++s)
         host_input_[static_cast<size_t>(j) * capacity_ + s] = input[s].v[j];
@@ -4148,16 +4096,25 @@ public:
     check(cudaMemcpyAsync(params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_));
     check(cudaMemcpyAsync(input_, host_input_, static_cast<size_t>(capacity_) * input_dim_ * sizeof(float),
                           cudaMemcpyHostToDevice, stream_));
-    check(cudaGraphLaunch(execution, stream_));
-    check(cudaMemcpyAsync(host_output_, output_, static_cast<size_t>(capacity_) * output_dim_ * 3 * sizeof(float),
-                          cudaMemcpyDeviceToHost, stream_));
-    check(cudaStreamSynchronize(stream_));
     const size_t output_elements = static_cast<size_t>(capacity_) * output_dim_;
+    const size_t output_bytes = output_elements * sizeof(float);
+    execution.launch(CrownBatchPhase::inference, stream_);
+    check(cudaMemcpyAsync(host_output_, output_, output_bytes, cudaMemcpyDeviceToHost, stream_));
+    check(cudaStreamSynchronize(stream_));
     for (int s = 0; s < count; ++s) {
-      y[s].n = lower[s].n = upper[s].n = output_dim_;
+      y[s].n = output_dim_;
+      for (int j = 0; j < output_dim_; ++j)
+        y[s].v[j] = host_output_[static_cast<size_t>(j) * capacity_ + s];
+    }
+
+    execution.launch(CrownBatchPhase::bounds, stream_);
+    check(cudaMemcpyAsync(host_output_ + output_elements, output_ + output_elements,
+                          2 * output_bytes, cudaMemcpyDeviceToHost, stream_));
+    check(cudaStreamSynchronize(stream_));
+    for (int s = 0; s < count; ++s) {
+      lower[s].n = upper[s].n = output_dim_;
       for (int j = 0; j < output_dim_; ++j) {
         const size_t i = static_cast<size_t>(j) * capacity_ + s;
-        y[s].v[j] = host_output_[i];
         lower[s].v[j] = host_output_[output_elements + i];
         upper[s].v[j] = host_output_[2 * output_elements + i];
       }
@@ -4169,17 +4126,12 @@ public:
   size_t allocated_bytes() const {
     return allocated_bytes_ + sparse_.allocated_bytes();
   }
-  size_t graph_nodes() const {
-    size_t nodes = 0;
-    check(cudaGraphGetNodes(graph_, nullptr, &nodes));
-    return nodes;
-  }
+  size_t graph_nodes() const { return graphs_.nodes(); }
 
   void cleanup() noexcept {
     if (stream_) cudaStreamSynchronize(stream_);
-    if (instance_) cudaGraphExecDestroy(instance_);
-    if (tail_instance_) cudaGraphExecDestroy(tail_instance_);
-    if (graph_) cudaGraphDestroy(graph_);
+    graphs_.reset();
+    tail_graphs_.reset();
     phase_timer_.reset();
     sparse_.clear();
     for (float *ptr : allocations_) cudaFree(ptr);
@@ -4189,8 +4141,8 @@ public:
     if (stream_) cudaStreamDestroy(stream_);
     allocations_.clear();
     layers_ = {};
-    net_ = nullptr; stream_ = nullptr; graph_ = nullptr; instance_ = nullptr;
-    tail_instance_ = nullptr; tail_count_ = 0;
+    net_ = nullptr; stream_ = nullptr;
+    tail_count_ = 0;
     params_ = nullptr; host_input_ = host_output_ = nullptr;
     capacity_ = input_dim_ = output_dim_ = max_dim_ = max_rows_ = 0;
     allocated_bytes_ = 0;
@@ -4201,30 +4153,22 @@ private:
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
   }
 
-  void capture_graph(int count, cudaGraph_t& graph, cudaGraphExec_t& execution) {
-    sparse_.capture(count == capacity_, graph, execution, [&] {
-      phase_timer_.capture(stream_, [&] { record_inference(count); }, [&] { record_bounds(count); });
+  void capture_graphs(int count, CrownBatchGraphs& graphs) {
+    graphs.capture(stream_, phase_timer_, [&] { record_inference(count); }, [&] { record_bounds(count); },
+                    [&](CrownBatchPhase phase, cudaGraph_t& graph, cudaGraphExec_t& executable,
+                        const auto& record) {
+      sparse_.capture(count == capacity_, phase, graph, executable, record);
     });
   }
 
-  cudaGraphExec_t graph_for_count(int count) {
-    if (count == capacity_) return instance_;
+  const CrownBatchGraphs& graphs_for_count(int count) {
+    if (count == capacity_) return graphs_;
     if (count != tail_count_) {
-      cudaGraph_t graph = nullptr;
-      cudaGraphExec_t execution = nullptr;
-      try {
-        capture_graph(count, graph, execution);
-      } catch (...) {
-        if (execution) cudaGraphExecDestroy(execution);
-        if (graph) cudaGraphDestroy(graph);
-        throw;
-      }
-      cudaGraphDestroy(graph);
-      if (tail_instance_) cudaGraphExecDestroy(tail_instance_);
-      tail_instance_ = execution;
+      tail_count_ = 0;
+      capture_graphs(count, tail_graphs_);
       tail_count_ = count;
     }
-    return tail_instance_;
+    return tail_graphs_;
   }
 
 
@@ -4423,9 +4367,8 @@ private:
   size_t allocated_bytes_ = 0;
   cudaStream_t stream_ = nullptr;
   CrownBatchPhaseTimer phase_timer_;
-  cudaGraph_t graph_ = nullptr;
-  cudaGraphExec_t instance_ = nullptr;
-  cudaGraphExec_t tail_instance_ = nullptr;
+  CrownBatchGraphs graphs_;
+  CrownBatchGraphs tail_graphs_;
   int tail_count_ = 0;
   CrownSparseSpMM sparse_;
   Batch2DParams *params_ = nullptr;
