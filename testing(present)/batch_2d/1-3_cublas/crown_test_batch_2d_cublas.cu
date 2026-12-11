@@ -25,6 +25,10 @@
 #include <string_view>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
 #include <io.h>
 #include <share.h>
 #include <sys/locking.h>
@@ -32,6 +36,32 @@
 #include <sys/file.h>
 #include <unistd.h>
 #endif
+
+// A standalone copy writes beside its executable. A binary in the shared
+// testing directory writes to its experiment subdirectory.
+static std::filesystem::path experiment_output_dir(const char *program) {
+  namespace fs = std::filesystem;
+  fs::path executable = program;
+#ifdef _WIN32
+  std::wstring module(32768, L'\0');
+  const auto length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+  if (length > 0 && length < module.size()) {
+    module.resize(length);
+    executable = module;
+  }
+#elif defined(__linux__)
+  std::error_code error;
+  const auto module = fs::read_symlink("/proc/self/exe", error);
+  if (!error) executable = module;
+#endif
+  const auto executable_dir = fs::absolute(executable).parent_path();
+  const fs::path source_file = __FILE__;
+  if (fs::is_regular_file(executable_dir / source_file.filename())) return executable_dir;
+  const auto experiment_dir = executable_dir / "batch_2d" / "1-3_cublas";
+  if (fs::is_directory(experiment_dir)) return experiment_dir;
+  if (source_file.is_absolute() && fs::is_regular_file(source_file)) return source_file.parent_path();
+  return executable_dir;
+}
 
 struct CrownBatchPhaseTotals {
   double infer_gpu_us = 0;
@@ -53,10 +83,12 @@ struct CrownBatchTiming {
 
 class CrownBatchCsv {
 public:
-  CrownBatchCsv(const char *variant, int method, int batch_size, bool experimental = false)
-      : variant_(variant), method_(method), batch_size_(batch_size), experimental_(experimental) {
-    std::filesystem::create_directories("timing");
-    std::filesystem::create_directories("results");
+  CrownBatchCsv(const std::filesystem::path& output_dir, const char *variant, int method,
+                int batch_size, bool experimental = false)
+      : output_dir_(output_dir), variant_(variant), method_(method), batch_size_(batch_size),
+        experimental_(experimental) {
+    std::filesystem::create_directories(output_dir_ / "timing");
+    std::filesystem::create_directories(output_dir_ / "results");
     rows_.imbue(std::locale::classic());
     rows_ << "method,eps,T,F,ratio";
     if (experimental_) rows_ << ",FP32_T";
@@ -79,12 +111,13 @@ public:
     auto run_id = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
     const char *methods[] = {"forward", "backward", "backward_only"};
     const std::string prefix = variant_ + "_" + methods[method_] + "_b" + std::to_string(batch_size_) + "_";
-    const auto timing_path = std::filesystem::path("timing") / ("timing_log_" + variant_ + ".csv");
+    const auto timing_path = output_dir_ / "timing" / ("timing_log_" + variant_ + ".csv");
     TimingLog timing_log(timing_path);
-    auto results_path = std::filesystem::path("results") / (prefix + std::to_string(run_id) + ".csv");
-    while (std::filesystem::exists(results_path)) {
-      results_path = std::filesystem::path("results") / (prefix + std::to_string(++run_id) + ".csv");
+    auto result_relative = std::filesystem::path("results") / (prefix + std::to_string(run_id) + ".csv");
+    while (std::filesystem::exists(output_dir_ / result_relative)) {
+      result_relative = std::filesystem::path("results") / (prefix + std::to_string(++run_id) + ".csv");
     }
+    const auto results_path = output_dir_ / result_relative;
 
     std::ostringstream summary;
     summary.imbue(std::locale::classic());
@@ -97,7 +130,7 @@ public:
             << ',' << timing.cases * 1e6 / timing.elapsed_us << ',' << timing.elapsed_us / timing.cases
             << ',' << timing.elapsed_us / timing.batches << ',' << timing.p50_us
             << ',' << timing.p95_us << ',' << timing.p99_us
-            << ',' << results_path.generic_string()
+            << ',' << result_relative.generic_string()
             << ',' << phases.infer_gpu_us / 1e6 << ',' << phases.crown_gpu_us / 1e6
             << ',' << phases.certify_cpu_us / 1e6 << ',' << other_us / 1e6
             << ',' << phases.infer_gpu_us * percent_per_us << ',' << phases.crown_gpu_us * percent_per_us
@@ -245,6 +278,7 @@ private:
     if (!out) throw std::runtime_error("Could not write " + path.string());
   }
 
+  std::filesystem::path output_dir_;
   std::string variant_;
   int method_;
   int batch_size_;
@@ -483,7 +517,7 @@ int main(int argc, char **argv) {
             "Invalid method, batch size, or sample count.");
     require(std::isfinite(epsilon) && epsilon >= 0.0f, "Invalid epsilon.");
     const char *variant = tiled_eval ? "batch_2d_cublas_fp32_eval_tiled_ordered" : batch_variant;
-    CrownBatchCsv csv(variant, method, batch_size, true);
+    CrownBatchCsv csv(experiment_output_dir(argv[0]), variant, method, batch_size, true);
     std::unique_ptr<FullyConnectedNetwork> net(load_custom_network(model_path.c_str()));
     require(net && net->num_layers > 0, "Model loading failed.");
     const int output_dim = network_output_dim(*net);

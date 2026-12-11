@@ -1,5 +1,3 @@
-#include "../../crown_batch_graphs.cuh"
-
 // 실험 1-3 | 배치 데이터를 큰 2D 행렬로 평탄화하고 cuBLAS FP32 GEMM으로 곱한다.
 // 메모리 풀 크기:
 //   - Matrix 슬롯 3개 (mat_add, matmul, rowwise_scale 등에서 최대 3개 동시 사용)
@@ -3474,6 +3472,137 @@ private:
 #include <cuda_runtime.h>
 #include <stdexcept>
 
+
+// Separate CUDA Graphs and event timing for this batch implementation.
+struct CrownBatchGpuTimes {
+  double inference_us = 0;
+  double crown_us = 0;
+};
+
+enum class CrownBatchPhase { inference, bounds };
+
+inline void check_batch_cuda(cudaError_t status) {
+  if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+class CrownBatchPhaseTimer {
+public:
+  CrownBatchPhaseTimer() = default;
+  CrownBatchPhaseTimer(const CrownBatchPhaseTimer&) = delete;
+  CrownBatchPhaseTimer& operator=(const CrownBatchPhaseTimer&) = delete;
+  ~CrownBatchPhaseTimer() { reset(); }
+
+  void init(bool enabled) {
+    if (enabled) {
+      for (auto& event : events_) check_batch_cuda(cudaEventCreate(&event));
+    }
+  }
+
+  bool enabled() const { return events_[0] != nullptr; }
+
+  template<class Record>
+  void record(cudaStream_t stream, CrownBatchPhase phase, const Record& kernels) const {
+    const int start = 2 * static_cast<int>(phase);
+    if (enabled()) check_batch_cuda(cudaEventRecordWithFlags(events_[start], stream, cudaEventRecordExternal));
+    kernels();
+    if (enabled()) check_batch_cuda(cudaEventRecordWithFlags(events_[start + 1], stream, cudaEventRecordExternal));
+  }
+
+  CrownBatchGpuTimes elapsed() const {
+    if (!enabled()) return {};
+    float inference_ms = 0, crown_ms = 0;
+    check_batch_cuda(cudaEventElapsedTime(&inference_ms, events_[0], events_[1]));
+    check_batch_cuda(cudaEventElapsedTime(&crown_ms, events_[2], events_[3]));
+    return {inference_ms * 1000.0, crown_ms * 1000.0};
+  }
+
+  void reset() noexcept {
+    for (auto& event : events_) {
+      if (event) cudaEventDestroy(event);
+      event = nullptr;
+    }
+  }
+
+private:
+  cudaEvent_t events_[4]{};
+};
+
+class CrownBatchGraphs {
+public:
+  CrownBatchGraphs() = default;
+  CrownBatchGraphs(const CrownBatchGraphs&) = delete;
+  CrownBatchGraphs& operator=(const CrownBatchGraphs&) = delete;
+  ~CrownBatchGraphs() { reset(); }
+
+  template<class Inference, class Bounds>
+  void capture(cudaStream_t stream, const CrownBatchPhaseTimer& timer,
+               const Inference& inference, const Bounds& bounds) {
+    capture(stream, timer, inference, bounds,
+            [stream](CrownBatchPhase, cudaGraph_t& graph, cudaGraphExec_t& executable, const auto& record) {
+      check_batch_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+      try {
+        record();
+        check_batch_cuda(cudaGetLastError());
+      } catch (...) {
+        cudaStreamEndCapture(stream, &graph);
+        throw;
+      }
+      check_batch_cuda(cudaStreamEndCapture(stream, &graph));
+      check_batch_cuda(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    });
+  }
+
+  template<class Inference, class Bounds, class Capture>
+  void capture(cudaStream_t stream, const CrownBatchPhaseTimer& timer,
+               const Inference& inference, const Bounds& bounds, const Capture& capture_phase) {
+    reset();
+    try {
+      capture_one(CrownBatchPhase::inference, capture_phase, [&] {
+        timer.record(stream, CrownBatchPhase::inference, inference);
+      });
+      capture_one(CrownBatchPhase::bounds, capture_phase, [&] {
+        timer.record(stream, CrownBatchPhase::bounds, bounds);
+      });
+    } catch (...) {
+      reset();
+      throw;
+    }
+  }
+
+  bool ready() const { return executables_[0] && executables_[1]; }
+  size_t nodes() const { return nodes_; }
+
+  void launch(CrownBatchPhase phase, cudaStream_t stream) const {
+    check_batch_cuda(cudaGraphLaunch(executables_[static_cast<int>(phase)], stream));
+  }
+
+  void reset() noexcept {
+    for (auto& executable : executables_) {
+      if (executable) cudaGraphExecDestroy(executable);
+      executable = nullptr;
+    }
+    nodes_ = 0;
+  }
+
+private:
+  template<class Capture, class Record>
+  void capture_one(CrownBatchPhase phase, const Capture& capture_phase, const Record& record) {
+    cudaGraph_t graph = nullptr;
+    try {
+      capture_phase(phase, graph, executables_[static_cast<int>(phase)], record);
+      size_t count = 0;
+      check_batch_cuda(cudaGraphGetNodes(graph, nullptr, &count));
+      nodes_ += count;
+    } catch (...) {
+      if (graph) cudaGraphDestroy(graph);
+      throw;
+    }
+    cudaGraphDestroy(graph);
+  }
+
+  cudaGraphExec_t executables_[2]{};
+  size_t nodes_ = 0;
+};
 
 namespace {
 
